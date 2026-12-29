@@ -1,6 +1,6 @@
 -- The command line, read without touching anything (pure).
 
-pub const USAGE : &str = "usage: vtemplate [NAME]\n       vtemplate --version | --help\n\n  Greets NAME (default: world). Replace this program with your tool."
+pub const USAGE : &str = "usage: vweb [NAME]\n       vweb --version | --help\n\n  Greets NAME (default: world). Replace this program with your tool."
 
 @derive Debug Clone PartialEq Eq
 pub data Command

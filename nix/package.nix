@@ -1,4 +1,4 @@
-# The vtemplate binary, built from Cargo.lock alone: no generated Cargo.nix,
+# The vweb binary, built from Cargo.lock alone: no generated Cargo.nix,
 # so a dependency bump (equilibrium's, or anyone's) needs no regeneration step.
 {
   lib,
@@ -21,6 +21,6 @@ in
       homepage = manifest.repository;
       license = lib.licenses.mit;
       platforms = lib.platforms.unix;
-      mainProgram = "vtemplate";
+      mainProgram = "vweb";
     };
   }

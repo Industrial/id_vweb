@@ -2,7 +2,7 @@
 
 import std::process::{Command, Output}
 
-const BIN : &str = env! \-> "CARGO_BIN_EXE_vtemplate"
+const BIN : &str = env! \-> "CARGO_BIN_EXE_vweb"
 
 const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
 
@@ -29,10 +29,10 @@ test "it greets the world, or a name, and exits 0"
 test "--version says the crate's version"
   v = run (&["--version"])
   assert_eq! \-> v.status.code () \-> Some 0
-  assert_eq! \-> out (&v) \-> format! \-> "vtemplate {VERSION}\n"
+  assert_eq! \-> out (&v) \-> format! \-> "vweb {VERSION}\n"
 
 test "a bad command line exits 2 with the usage on stderr"
   bad = run (&["--loud"])
   assert_eq! \-> bad.status.code () \-> Some 2
   assert_eq! \-> out (&bad) \-> ""
-  assert! \-> (err (&bad)).contains "usage: vtemplate" \-> "{err (&bad)}"
+  assert! \-> (err (&bad)).contains "usage: vweb" \-> "{err (&bad)}"

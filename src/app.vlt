@@ -28,7 +28,7 @@ answer : Command -> Outcome
 answer command =
   | command is Command::Greet name = done $ greeting (&name)
   | command is Command::Help       = done "{USAGE}\n"
-  | command is Command::Version    = done "vtemplate {VERSION}\n"
+  | command is Command::Version    = done "vweb {VERSION}\n"
 
 -- The arguments (the program's name left out) to what the program does.
 pub outcome : &[String] -> Outcome
@@ -37,7 +37,7 @@ outcome args =
   | parsed is Ok command = answer command
   | parsed is Err why    = Outcome {
     output = String::new (),
-    error = "vtemplate: {why}\n{USAGE}\n",
+    error = "vweb: {why}\n{USAGE}\n",
     code = 2,
   }
 
@@ -150,13 +150,13 @@ test "a greeting on stdout, exit 0"
 
 test "help and version print and exit 0"
   help = ran (&["--help"])
-  assert! \-> help.out.starts_with "usage: vtemplate" \-> "{help.out}"
+  assert! \-> help.out.starts_with "usage: vweb" \-> "{help.out}"
   assert_eq! \-> help.code \-> Some 0
   version = ran (&["--version"])
-  assert_eq! \-> version.out \-> format! \-> "vtemplate {VERSION}\n"
+  assert_eq! \-> version.out \-> format! \-> "vweb {VERSION}\n"
 
 test "a bad command line exits 2 with the usage on stderr"
   r = ran (&["--loud"])
   assert_eq! \-> r.out \-> ""
-  assert! \-> r.err.starts_with "vtemplate: no option named --loud\nusage:" \-> "{r.err}"
+  assert! \-> r.err.starts_with "vweb: no option named --loud\nusage:" \-> "{r.err}"
   assert_eq! \-> r.code \-> Some 2

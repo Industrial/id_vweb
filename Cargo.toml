@@ -1,14 +1,14 @@
 [package]
-name = "id_vtemplate"
+name = "id_vweb"
 version = "0.1.0"
 edition = "2024"
 authors = ["Industrial"]
-description = "The id_v* repository template: a minimal Voltaic program on id_effect, with its flake, devenv, CI and release workflow"
+description = "Web search and fetch for agents: SearXNG results and readable, redacted Markdown pages, over MCP"
 license = "MIT"
-repository = "https://github.com/Industrial/id_vtemplate"
-homepage = "https://github.com/Industrial/id_vtemplate"
+repository = "https://github.com/Industrial/id_vweb"
+homepage = "https://github.com/Industrial/id_vweb"
 readme = "README.md"
-keywords = ["cli", "voltaic", "id_effect", "template"]
+keywords = ["cli", "voltaic", "id_effect"]
 categories = ["command-line-utilities"]
 # The crate is the Rust and Voltaic sources; the Nix and devenv files are for
 # the repository, not for crates.io.
@@ -37,9 +37,9 @@ voltaic-driver = "=3.1.0"
 voltaic-diag = "=3.1.0"
 
 [lib]
-name = "id_vtemplate"
+name = "id_vweb"
 path = "src/lib.rs"
 
 [[bin]]
-name = "vtemplate"
+name = "vweb"
 path = "src/main.rs"

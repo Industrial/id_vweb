@@ -1,4 +1,4 @@
-//! id_vtemplate (binary `vtemplate`): the id_v* repository template's program.
+//! id_vweb (binary `vweb`): the id_v* repository template's program.
 //!
 //! The source is Voltaic on id_effect:
 //! - `src/cli.vlt`: the command line (pure).

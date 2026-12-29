@@ -78,9 +78,9 @@ jobs:
             on { print }
           ' CHANGELOG.md > notes.md 2>/dev/null || true
           if [ -s notes.md ]; then
-            gh release create "$TAG" --verify-tag --title "id_vtemplate $version" --notes-file notes.md --repo "$GITHUB_REPOSITORY"
+            gh release create "$TAG" --verify-tag --title "id_vweb $version" --notes-file notes.md --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$TAG" --verify-tag --title "id_vtemplate $version" --generate-notes --repo "$GITHUB_REPOSITORY"
+            gh release create "$TAG" --verify-tag --title "id_vweb $version" --generate-notes --repo "$GITHUB_REPOSITORY"
           fi
 
   build:
@@ -101,24 +101,24 @@ jobs:
           nix build .#default -L
           nix build .#default --rebuild -L
           mkdir -p dist
-          cp result/bin/vtemplate "dist/vtemplate-$TAG-x86_64-linux"
+          cp result/bin/vweb "dist/vweb-$TAG-x86_64-linux"
       - name: .crate and SBOM
         run: |
           nix shell nixpkgs#cargo nixpkgs#rustc nixpkgs#cargo-cyclonedx --command bash -c '
             cargo package --locked
-            cp target/package/id_vtemplate-*.crate dist/
-            cargo cyclonedx --format json --override-filename id_vtemplate.cdx
-            cp id_vtemplate.cdx.json "dist/id_vtemplate-$TAG.cdx.json"
+            cp target/package/id_vweb-*.crate dist/
+            cargo cyclonedx --format json --override-filename id_vweb.cdx
+            cp id_vweb.cdx.json "dist/id_vweb-$TAG.cdx.json"
           '
       - uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
-            dist/vtemplate-*
-            dist/id_vtemplate-*.crate
+            dist/vweb-*
+            dist/id_vweb-*.crate
       - uses: actions/attest-sbom@v2
         with:
-          subject-path: dist/vtemplate-*
-          sbom-path: dist/id_vtemplate-${{ env.TAG }}.cdx.json
+          subject-path: dist/vweb-*
+          sbom-path: dist/id_vweb-${{ env.TAG }}.cdx.json
       - name: Attach to the release
         if: ${{ !inputs.dry_run }}
         env:
@@ -153,8 +153,8 @@ jobs:
           fi
           nix shell nixpkgs#cargo nixpkgs#rustc --command bash -c '
             version=$(sed -n "s/^version = \"\(.*\)\"/\1/p" Cargo.toml | head -1)
-            if [ -z "$DRY_RUN" ] && curl -fsS -A "id_vtemplate-publish (github.com/Industrial/id_vtemplate)" "https://crates.io/api/v1/crates/id_vtemplate/$version" >/dev/null 2>&1; then
-              echo "id_vtemplate $version is already on crates.io"; exit 0
+            if [ -z "$DRY_RUN" ] && curl -fsS -A "id_vweb-publish (github.com/Industrial/id_vweb)" "https://crates.io/api/v1/crates/id_vweb/$version" >/dev/null 2>&1; then
+              echo "id_vweb $version is already on crates.io"; exit 0
             fi
             cargo publish --locked $DRY_RUN
           '
