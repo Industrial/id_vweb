@@ -1,0 +1,38 @@
+-- The binary itself: what it prints, and its exit codes.
+
+import std::process::{Command, Output}
+
+const BIN : &str = env! \-> "CARGO_BIN_EXE_vtemplate"
+
+const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
+
+run : &[&str] -> Output
+run args =
+  mut c = Command::new BIN
+  c.args args
+  (c.output ()).expect "the binary runs"
+
+out : &Output -> String
+out o = (String::from_utf8_lossy (&o.stdout)).into_owned ()
+
+err : &Output -> String
+err o = (String::from_utf8_lossy (&o.stderr)).into_owned ()
+
+test "it greets the world, or a name, and exits 0"
+  world = run (&[])
+  assert_eq! \-> world.status.code () \-> Some 0
+  assert_eq! \-> out (&world) \-> "hello, world\n"
+  assert_eq! \-> err (&world) \-> ""
+  ada = run (&["ada"])
+  assert_eq! \-> out (&ada) \-> "hello, ada\n"
+
+test "--version says the crate's version"
+  v = run (&["--version"])
+  assert_eq! \-> v.status.code () \-> Some 0
+  assert_eq! \-> out (&v) \-> format! \-> "vtemplate {VERSION}\n"
+
+test "a bad command line exits 2 with the usage on stderr"
+  bad = run (&["--loud"])
+  assert_eq! \-> bad.status.code () \-> Some 2
+  assert_eq! \-> out (&bad) \-> ""
+  assert! \-> (err (&bad)).contains "usage: vtemplate" \-> "{err (&bad)}"

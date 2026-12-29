@@ -1,0 +1,42 @@
+-- The command line, read without touching anything (pure).
+
+pub const USAGE : &str = "usage: vtemplate [NAME]\n       vtemplate --version | --help\n\n  Greets NAME (default: world). Replace this program with your tool."
+
+@derive Debug Clone PartialEq Eq
+pub data Command
+  = Greet String
+  | Help
+  | Version
+
+-- The arguments after the program's name.
+pub parse_args : &[String] -> Result Command String
+parse_args args =
+  first = (args.first ()).map_or "" (\a -> a.as_str ())
+  | args.len () > 1                    = Err "one NAME at most, not {args.len ()} arguments"
+  | first == "--help" || first == "-h" = Ok Command::Help
+  | first == "--version"               = Ok Command::Version
+  | first.starts_with '-'              = Err "no option named {first}"
+  | first.is_empty ()                  = Ok (Command::Greet ("world".to_string ()))
+  | _                                  = Ok (Command::Greet (first.to_string ()))
+
+-- What `Greet` prints.
+pub greeting : &str -> String
+greeting name = "hello, {name}\n"
+
+@cfg test
+words : &[&str] -> Vec String
+words xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
+
+test "a name, or the world"
+  assert_eq! \-> parse_args (&[]) \-> Ok (Command::Greet ("world".to_string ()))
+  assert_eq! \-> parse_args (&words (&["ada"])) \-> Ok (Command::Greet ("ada".to_string ()))
+  assert_eq! \-> greeting "ada" \-> "hello, ada\n"
+
+test "help and version"
+  assert_eq! \-> parse_args (&words (&["--help"])) \-> Ok Command::Help
+  assert_eq! \-> parse_args (&words (&["-h"])) \-> Ok Command::Help
+  assert_eq! \-> parse_args (&words (&["--version"])) \-> Ok Command::Version
+
+test "what is refused, and why"
+  assert_eq! \-> parse_args (&words (&["--loud"])) \-> Err ("no option named --loud".to_string ())
+  assert_eq! \-> parse_args (&words (&["a", "b"])) \-> Err ("one NAME at most, not 2 arguments".to_string ())

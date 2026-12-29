@@ -1,0 +1,33 @@
+-- The capabilities: every way the program touches the world, as a trait whose
+-- methods return an Effect, behind a newtype that is the capability's identity
+-- in the environment. `live.vlt` holds the real ones; `app.vlt`'s tests
+-- provide in-memory ones through the same traits.
+
+import std::sync::Arc
+
+import id_effect::{Effect, HCons, HNil, Never, caps}
+
+-- Where text goes.
+pub class Printer
+  print : &Self -> String -> Effect () Never
+
+-- The status the program exits with.
+pub class Exiting
+  exit : &Self -> u8 -> Effect () Never
+
+@derive Clone
+pub newtype Stdout = Stdout
+  pub inner (Arc (dyn Printer + Send + Sync))
+
+@derive Clone
+pub newtype Stderr = Stderr
+  pub inner (Arc (dyn Printer + Send + Sync))
+
+@derive Clone
+pub newtype Exit = Exit
+  pub inner (Arc (dyn Exiting + Send + Sync))
+
+pub type AppEnv = caps!(Stdout, Stderr, Exit)
+
+pub env : Stdout -> Stderr -> Exit -> AppEnv
+env out err exit = HCons (Arc::new out) (HCons (Arc::new err) (HCons (Arc::new exit) HNil))

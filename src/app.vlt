@@ -1,0 +1,162 @@
+-- The program over the capabilities in `ports.vlt`. Every decision is a plain
+-- function (`outcome`); the effects only print and set the exit status, so the
+-- tests below run the whole program on in-memory capabilities.
+
+import id_effect::{Effect, Need, Never, need}
+
+import crate::cli::{Command, USAGE, greeting, parse_args}
+import crate::ports::{AppEnv, Exit, Stderr, Stdout}
+
+pub const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
+
+-- What to print on stdout and stderr, and the exit status: 0, or 2 for a bad
+-- command line.
+@derive Debug Clone PartialEq Eq
+pub data Outcome
+  pub output String
+  pub error  String
+  pub code   u8
+
+done : String -> Outcome
+done output = Outcome {
+  output,
+  error = String::new (),
+  code = 0,
+}
+
+answer : Command -> Outcome
+answer command =
+  | command is Command::Greet name = done $ greeting (&name)
+  | command is Command::Help       = done "{USAGE}\n"
+  | command is Command::Version    = done "vtemplate {VERSION}\n"
+
+-- The arguments (the program's name left out) to what the program does.
+pub outcome : &[String] -> Outcome
+outcome args =
+  parsed = parse_args args
+  | parsed is Ok command = answer command
+  | parsed is Err why    = Outcome {
+    output = String::new (),
+    error = "vtemplate: {why}\n{USAGE}\n",
+    code = 2,
+  }
+
+say : String -> Effect () Never AppEnv
+say text =
+  out : Need Stdout = need ()
+  out.flat_map (move \o -> (o.inner.print text).any_env ())
+
+warn : String -> Effect () Never AppEnv
+warn text =
+  err : Need Stderr = need ()
+  err.flat_map (move \e -> (e.inner.print text).any_env ())
+
+exit_with : u8 -> Effect () Never AppEnv
+exit_with code =
+  exit : Need Exit = need ()
+  exit.flat_map (move \x -> (x.inner.exit code).any_env ())
+
+-- Print, then set the status.
+pub program : Vec String -> Effect () Never AppEnv
+program args =
+  o = outcome (&args)
+  code  = o.code
+  error = o.error
+  ((say o.output).flat_map (move \_ -> warn error)).flat_map (move \_ -> exit_with code)
+
+-- In-memory capabilities: printers and an exit status that record what they
+-- were given.
+
+@cfg test
+import std::sync::{Arc, Mutex, PoisonError}
+
+@cfg test
+import id_effect::{Layer, run_test, sync}
+
+@cfg test
+import crate::ports::{Exiting, Printer, env}
+
+@cfg test
+data Recorder
+  text (Arc (Mutex String))
+
+@cfg test
+instance Printer Recorder
+  print : &Self -> String -> Effect () Never
+  print it text =
+    kept = Arc::clone $ &it.text
+    sync $ move \-> (kept.lock ().unwrap_or_else PoisonError::into_inner).push_str (&text)
+
+@cfg test
+data StatusRecorder
+  code (Arc (Mutex (Option u8)))
+
+@cfg test
+instance Exiting StatusRecorder
+  exit : &Self -> u8 -> Effect () Never
+  exit it code =
+    kept = Arc::clone $ &it.code
+    sync $ move \-> store (&kept) code
+
+@cfg test
+store : &Mutex (Option u8) -> u8 -> ()
+store cell code =
+  mut held = cell.lock ().unwrap_or_else PoisonError::into_inner
+  *held := Some code
+  ()
+
+-- What a run printed and the status it set.
+@derive Debug Clone PartialEq Eq
+@cfg test
+data Ran
+  out  String
+  err  String
+  code (Option u8)
+
+@cfg test
+ran : &[&str] -> Ran
+ran args =
+  out  = Arc::new $ Mutex::new $ String::new ()
+  err  = Arc::new $ Mutex::new $ String::new ()
+  code = Arc::new $ Mutex::new None
+  printed = Stdout {
+    inner = Arc::new (Recorder {
+      text = Arc::clone $ &out,
+    }),
+  }
+  warned = Stderr {
+    inner = Arc::new (Recorder {
+      text = Arc::clone $ &err,
+    }),
+  }
+  status = Exit {
+    inner = Arc::new (StatusRecorder {
+      code = Arc::clone $ &code,
+    }),
+  }
+  layer = Layer::succeed $ env printed warned status
+  _exit = run_test $ (program ((args.iter ().map (\a -> a.to_string ())).collect ())).provide_layer layer
+  Ran {
+    out = (out.lock ().unwrap_or_else PoisonError::into_inner).clone (),
+    err = (err.lock ().unwrap_or_else PoisonError::into_inner).clone (),
+    code = *(code.lock ().unwrap_or_else PoisonError::into_inner),
+  }
+
+test "a greeting on stdout, exit 0"
+  r = ran (&["ada"])
+  assert_eq! \-> r.out \-> "hello, ada\n"
+  assert_eq! \-> r.err \-> ""
+  assert_eq! \-> r.code \-> Some 0
+
+test "help and version print and exit 0"
+  help = ran (&["--help"])
+  assert! \-> help.out.starts_with "usage: vtemplate" \-> "{help.out}"
+  assert_eq! \-> help.code \-> Some 0
+  version = ran (&["--version"])
+  assert_eq! \-> version.out \-> format! \-> "vtemplate {VERSION}\n"
+
+test "a bad command line exits 2 with the usage on stderr"
+  r = ran (&["--loud"])
+  assert_eq! \-> r.out \-> ""
+  assert! \-> r.err.starts_with "vtemplate: no option named --loud\nusage:" \-> "{r.err}"
+  assert_eq! \-> r.code \-> Some 2

@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# bin/onboard OWNER/REPO: the GitHub settings an id_v* repository needs, which a
+# template does not carry over. Idempotent: run it again at any time.
+#
+#   - allow auto-merge, delete the head branch on merge
+#   - topic `id-v` (existing topics kept)
+#   - the `main` ruleset from .github/rulesets/main.json (created, or updated in place):
+#     no deletion, no force push, linear history, required checks devenv, flake,
+#     reproduce, gitleaks (coverage runs but is not required: owner decision)
+#
+# Needs GH_TOKEN for an account with admin rights on the repository, e.g.
+#   GH_TOKEN=$(gh auth token --user Industrial) bin/onboard Industrial/id_vfoo
+set -euo pipefail
+
+repo=${1:-}
+if [[ ! $repo =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+    echo "usage: bin/onboard OWNER/REPO" >&2
+    exit 2
+fi
+: "${GH_TOKEN:?set GH_TOKEN, e.g. GH_TOKEN=\$(gh auth token --user Industrial)}"
+export GH_TOKEN
+ruleset="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.github/rulesets/main.json"
+
+gh api -X PATCH "repos/$repo" -F allow_auto_merge=true -F delete_branch_on_merge=true --silent
+echo "settings: allow_auto_merge, delete_branch_on_merge"
+
+gh api "repos/$repo/topics" --jq '{names: ((.names + ["id-v"]) | unique)}' |
+    gh api -X PUT "repos/$repo/topics" --input - --jq '"topics: " + (.names | join(", "))'
+
+id=$(gh api "repos/$repo/rulesets" --jq '.[] | select(.name == "main") | .id' | head -1)
+if [ -n "$id" ]; then
+    gh api -X PUT "repos/$repo/rulesets/$id" --input "$ruleset" --jq '"ruleset: main updated (" + (.id | tostring) + ")"'
+else
+    gh api -X POST "repos/$repo/rulesets" --input "$ruleset" --jq '"ruleset: main created (" + (.id | tostring) + ")"'
+fi
+
+if gh secret list -R "$repo" 2>/dev/null | grep -q '^CARGO_REGISTRY_TOKEN\b'; then
+    echo "secret: CARGO_REGISTRY_TOKEN is set"
+else
+    cat <<MSG
+secret: CARGO_REGISTRY_TOKEN is not set. publish.yml needs it for the crate's first
+publish (later ones can use crates.io Trusted Publishing). Set it with:
+
+  cd ~/.dotfiles && bin/with-devenv bin/secret-to-github crates-io-token CARGO_REGISTRY_TOKEN $repo
+MSG
+fi

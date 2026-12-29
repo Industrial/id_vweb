@@ -1,0 +1,45 @@
+[package]
+name = "id_vtemplate"
+version = "0.1.0"
+edition = "2024"
+authors = ["Industrial"]
+description = "The id_v* repository template: a minimal Voltaic program on id_effect, with its flake, devenv, CI and release workflow"
+license = "MIT"
+repository = "https://github.com/Industrial/id_vtemplate"
+homepage = "https://github.com/Industrial/id_vtemplate"
+readme = "README.md"
+keywords = ["cli", "voltaic", "id_effect", "template"]
+categories = ["command-line-utilities"]
+# The crate is the Rust and Voltaic sources; the Nix and devenv files are for
+# the repository, not for crates.io.
+include = [
+  "src/**",
+  "tests/**",
+  "build.rs",
+  "Cargo.toml",
+  "Cargo.lock",
+  "README.md",
+  "LICENSE",
+  "CHANGELOG.md",
+]
+
+build = "build.rs"
+
+[dependencies]
+# One id_effect version per build (types do not unify across versions): pinned exactly.
+id_effect = { version = "=0.13.0", default-features = false }
+
+# Voltaic as a library: build.rs compiles src/*.vlt to Rust. The published
+# crates ship their generated Rust, so no voltaic binary or bootstrap is needed.
+# Pinned exactly: bump deliberately and re-run the tests.
+[build-dependencies]
+voltaic-driver = "=3.1.0"
+voltaic-diag = "=3.1.0"
+
+[lib]
+name = "id_vtemplate"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vtemplate"
+path = "src/main.rs"

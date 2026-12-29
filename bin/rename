@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# bin/rename NAME ["DESCRIPTION"]: make this template copy your tool. Run it once,
+# right after creating the repository from the template, then delete nothing by hand:
+#
+#   bin/rename vfoo "What vfoo does, in one sentence"
+#
+# NAME is the binary (`vfoo`); the crate, the repository and the flake package
+# become `id_vfoo`. `id_vfoo` is accepted too. It rewrites every tracked file
+# (Cargo.lock's own entry included, as `cargo update --workspace` would), drops
+# the template-only parts of README.md, starts CHANGELOG.md afresh, and removes
+# itself. Review with `git diff`, then `devenv test`.
+set -euo pipefail
+
+name=${1:-}
+name=${name#id_}
+if [[ ! $name =~ ^[a-z][a-z0-9_-]*$ ]] || [ "$name" = vtemplate ]; then
+    echo "usage: bin/rename NAME [\"DESCRIPTION\"]   (NAME: the binary, e.g. vfoo)" >&2
+    exit 2
+fi
+crate="id_$name"
+upper=$(printf '%s' "$name" | tr 'a-z-' 'A-Z_')
+desc=${2:-}
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+self=bin/rename
+
+# README.md: the template-only part goes first, while its markers are intact.
+sed -i '/<!-- template:start -->/,/<!-- template:end -->/d' README.md
+
+git ls-files -z | grep -zv -e '^flake.lock$' -e '^devenv.lock$' -e "^$self\$" |
+    xargs -0 grep -lZ -e vtemplate -e VTEMPLATE 2>/dev/null |
+    xargs -0 -r sed -i -e "s/id_vtemplate/$crate/g" -e "s/vtemplate/$name/g" -e "s/VTEMPLATE/$upper/g"
+
+if [ -n "$desc" ]; then
+    esc=$(printf '%s' "$desc" | sed -e 's/[\/&|]/\\&/g' -e 's/"/\\\\"/g')
+    sed -i "s|^description = \".*\"|description = \"$esc\"|" Cargo.toml
+    sed -i "s|^  description = \".*\";|  description = \"$crate: $esc\";|" flake.nix
+fi
+
+sed -i 's/, "template"\]/]/' Cargo.toml
+
+cat >CHANGELOG.md <<MD
+# Changelog
+
+## 0.1.0
+
+First release.
+MD
+
+git rm -q --cached "$self" 2>/dev/null || true
+rm -f "$self"
+echo "renamed to $crate (binary $name). Next: git diff, devenv test, commit."
