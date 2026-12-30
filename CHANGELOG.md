@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.3 - 2026-12-30
+
+- mcp: half the per-session instructions and tool definitions, behaviour unchanged (#12).
+
 ## 0.1.2 - 2026-12-30
 
 - fetch: focus, only the sections that answer a question (#10).
