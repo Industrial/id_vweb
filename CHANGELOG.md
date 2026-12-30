@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2 - 2026-12-30
+
+- fetch: focus, only the sections that answer a question (#10).
+
 ## 0.1.1 - 2026-12-30
 
 - fetch: PDF text, by page (`--pages`).

@@ -1,6 +1,6 @@
 [package]
 name = "id_vweb"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 authors = ["Industrial"]
 description = "Web search and fetch for agents: SearXNG results and readable, redacted Markdown pages, over MCP"
