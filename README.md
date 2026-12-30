@@ -9,7 +9,7 @@ reader: short, structured, nothing repeated.
 
 ```sh
 vweb search QUERY... [--limit N]                     # SearXNG hits: title, URL, one-line snippet
-vweb fetch URL [--max-tokens N] [--selector CSS]     # the page's main content as Markdown
+vweb fetch URL [--max-tokens N] [--selector CSS] [--pages N-M]  # the main content as Markdown
 vweb mcp                                             # both, as MCP tools `search` and `fetch`
 vweb --version | --help
 ```
@@ -20,9 +20,23 @@ vweb --version | --help
 - **fetch** does one HTTP GET (30 s, 5 redirects, 10 MB at most), extracts the
   main content readability-style ([dom_smoothie](https://crates.io/crates/dom_smoothie);
   the page's `<main>` when readability drops much of it), and converts it to
-  Markdown without images, forms, scripts or text hidden from readers.
+  Markdown without images, forms, scripts or text hidden from readers; links
+  are resolved against the page's URL (or its `<base href>`).
   `--selector` returns only what a CSS selector matches. Text bodies (plain,
-  JSON, Markdown…) come back as they are; PDFs are not extracted yet.
+  JSON, Markdown…) come back as they are.
+- **PDFs**: the text of each page under `## Page N`
+  ([pdf-extract](https://crates.io/crates/pdf-extract), pure Rust);
+  `--pages 3`, `2-5` or `4-` picks some. A PDF without a text layer says so.
+- **APIs instead of pages**: `crates.io/crates/NAME[/VERSION]` (a JavaScript
+  app) is read from the crates.io API: description, downloads, license, MSRV,
+  links, features, recent versions and the README. `github.com/O/R/issues/N`
+  and `/pull/N` are read from the REST API: the body and every comment (the
+  HTML shows only some), and for a pull request its branches, size, reviews
+  and review comments. The API is asked with a token from
+  `gh auth token --user $VWEB_GH_USER` (default `Industrial`) when gh has one,
+  sent to api.github.com only and never printed; without one GitHub allows
+  60 requests an hour. When the API refuses, the HTML page is read instead,
+  and the note says why. `--selector` always reads the HTML.
 - **Redaction**: secret-looking strings (gitleaks' default rules: provider
   tokens, private keys, JWTs, a high-entropy `key = value`) become
   `[REDACTED:<rule>]`, in the body and in the Markdown, before anything is

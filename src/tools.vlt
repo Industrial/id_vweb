@@ -5,12 +5,16 @@
 --
 -- Everything a tool returns has been through `redacted` first.
 
-import id_effect::{Effect, Need, Never, need, succeed}
+import id_effect::{Concurrency, Effect, Need, Never, for_each_par, need, succeed}
+import serde_json::Value
+
+import crate::adapters::{CrateInfo, GITHUB_ACCEPT, Route, Thread, crate_api, crate_info, crate_markdown, first_asks, follow_ups, json_of, rate_hint, readme_url, route, thread_markdown}
 
 import crate::budget::{head, tokens}
-import crate::cache::{Entry, Plan, Request, Response, from_json, key, plan, settle, to_json}
+import crate::cache::{Entry, Plan, Request, Response, body_bytes, from_json, key, plan, settle, to_json}
 import crate::cli::{Fetching, Searching}
-import crate::extract::{Page, page}
+import crate::extract::{Page, fragment, is_pdf, page}
+import crate::pdf::pdf_page
 import crate::ports::{AppEnv, Http, Store, Time}
 import crate::redact::{redacted, unescaped}
 import crate::search::{hits, rendered, search_url}
@@ -119,23 +123,99 @@ fetch f =
       url,
       ...f
     }
-    name  = key (&asked.url)
-    (load (name.clone ())).flat_map (move \text -> now.flat_map (move \t -> planned asked name (text.and_then (\s -> from_json (&s))) t))
+    -- A selector is about the page's own HTML.
+    | asked.selector.is_some () = page_fetch asked None
+    | _                         =
+      r = route (&asked.url)
+      routed asked r
 
-planned : Fetching -> String -> Option Entry -> u64 -> Effect Answer Never AppEnv
-planned f name stored t =
-  decided = plan (&f.url) (stored.clone ()) t
-  | decided is Plan::Fresh e = shown f e None
-  | decided is Plan::Get req = (http_get req ACCEPT_PAGE).flat_map (move \got -> settled f name stored got t)
+routed : Fetching -> Route -> Effect Answer Never AppEnv
+routed f r =
+  | r is Route::Crate name version = crate_fetch f name version
+  | r is Route::GitHub t           = thread_fetch f t
+  | _                              = page_fetch f None
 
-settled : Fetching -> String -> Option Entry -> Result Response String -> u64 -> Effect Answer Never AppEnv
-settled f name stored got t =
-  | settle stored got t is Err why = succeed $ failed "{f.url}: {why}"
+-- What the cache gives for a URL: the entry and a note when it is a stale
+-- copy, or why there is none.
+pub type Got = Result (Entry, Option String) String
+
+-- A URL through the cache.
+pub cached : String -> &str -> Effect Got Never AppEnv
+cached url accept =
+  accept = accept.to_string ()
+  name   = key (&url)
+  (load (name.clone ())).flat_map (move \text -> now.flat_map (move \t -> planned url accept name (text.and_then (\s -> from_json (&s))) t))
+
+planned : String -> String -> String -> Option Entry -> u64 -> Effect Got Never AppEnv
+planned url accept name stored t =
+  decided = plan (&url) (stored.clone ()) t
+  | decided is Plan::Fresh e = succeed $ Ok ((e, None))
+  | decided is Plan::Get req = (http_get req (&accept)).flat_map (move \got -> settled name stored got t)
+
+settled : String -> Option Entry -> Result Response String -> u64 -> Effect Got Never AppEnv
+settled name stored got t =
+  | settle stored got t is Err why = succeed $ Err why
   | settle stored got t is Ok s    =
-    entry = s.entry.clone ()
-    note  = s.note.clone ()
-    | s.save = (save name (to_json (&s.entry))).flat_map (move \_ -> shown f entry note)
-    | _      = shown f entry note
+    kept = Ok ((s.entry.clone (), s.note.clone ()))
+    | s.save = (save name (to_json (&s.entry))).map (move \_ -> kept)
+    | _      = succeed kept
+
+-- The page itself; `said` goes under it (why its API was not used).
+page_fetch : Fetching -> Option String -> Effect Answer Never AppEnv
+page_fetch f said = (cached (f.url.clone ()) ACCEPT_PAGE).flat_map (move \got -> paged f said got)
+
+paged : Fetching -> Option String -> Got -> Effect Answer Never AppEnv
+paged f said got =
+  | got is Err why  = succeed $ failed "{f.url}: {why}"
+  | got is Ok found =
+    (e, note) = found
+    shown f e ((said.into_iter ().chain note).collect ())
+
+-- crates.io: the crate's JSON, then its README.
+crate_fetch : Fetching -> String -> Option String -> Effect Answer Never AppEnv
+crate_fetch f name version = (cached (crate_api (&name)) "application/json").flat_map (move \got -> crate_got f version got)
+
+crate_got : Fetching -> Option String -> Got -> Effect Answer Never AppEnv
+crate_got f version got =
+  | got is Err why  = succeed $ failed "{f.url}: crates.io API: {why}"
+  | got is Ok found =
+    (e, note) = found
+    info      = crate_info (&e.body) version
+    | info is Err why = succeed $ failed "{f.url}: {why}"
+    | info is Ok i    = (cached (readme_url (&i.name) (&i.version)) ACCEPT_PAGE).flat_map (move \readme -> readme_got f i note readme)
+
+readme_got : Fetching -> CrateInfo -> Option String -> Got -> Effect Answer Never AppEnv
+readme_got f info note readme =
+  text   = readme.ok ().map (\found -> fragment (&found.0.body) (&"https://crates.io/crates/{info.name}"))
+  landed = f.url.clone ()
+  delivered f (bare (crate_markdown (&info) text)) (note.into_iter ().collect ()) 0 landed
+
+-- Text that is already Markdown, as a page.
+bare : String -> Page
+bare markdown = Page {
+  title = String::new (),
+  markdown,
+}
+
+-- Each URL through the cache, one after the other: the bodies, or why not.
+asked_all : Vec String -> Effect (Vec (Result String String)) Never AppEnv
+asked_all urls = for_each_par urls (\u -> (cached u GITHUB_ACCEPT).map (\got -> got.map (\found -> found.0.body))) Concurrency::Sequential
+
+-- GitHub: the issue (and the pull request), then every list behind it.
+thread_fetch : Fetching -> Thread -> Effect Answer Never AppEnv
+thread_fetch f t = (asked_all (first_asks (&t))).flat_map (move \got -> thread_got f t got)
+
+thread_got : Fetching -> Thread -> Vec (Result String String) -> Effect Answer Never AppEnv
+thread_got f t got =
+  first = (got.first ()).cloned ().unwrap_or (Err "no answer".to_string ())
+  | first is Err why = page_fetch f (Some "GitHub API: {why}{rate_hint (&why)}; the HTML page instead")
+  | first is Ok body =
+    issue = json_of (&body)
+    pull  = ((got.get 1).and_then (\r -> r.as_ref ().ok ())).map_or (Value::Null) (\b -> json_of b)
+    (asked_all (follow_ups (&t) (&issue) (&pull))).flat_map (move \rest ->
+      (text, note) = thread_markdown (&t) (&issue) (&pull) (&rest)
+      landed       = f.url.clone ()
+      delivered f (bare text) (note.into_iter ().collect ()) 0 landed)
 
 -- The page as an agent reads it: the title as a heading (unless the Markdown
 -- starts with one), where it came from when a redirect moved it, the Markdown.
@@ -164,31 +244,49 @@ cut_note kept total saved =
   | saved is Ok path  = "{kept} of {total} tokens shown; all of it: {path}"
   | saved is Err why  = "{kept} of {total} tokens shown; the rest could not be saved: {why}"
 
-shown : Fetching -> Entry -> Option String -> Effect Answer Never AppEnv
-shown f e note =
-  -- The body first (Markdown escapes would hide a token from the rules), then
-  -- the page, for what extraction put together.
-  (body, in_body) = redacted (&e.body)
-  read            = page (&e.content_type) (&body) (&e.url) (f.selector.as_deref ())
-  | read is Err why = succeed $ failed "{e.url}: {why}"
-  | read is Ok p    =
-    (text, in_page) = redacted (&unescaped (&composed (&p) (&f.url) (&e.url)))
-    secrets   = in_body + in_page
-    total     = tokens (&text)
-    mut notes = note.into_iter ().collect () : Vec String
-    | p.markdown.trim ().is_empty () = notes.push $ "no readable text: the page may be built by JavaScript".to_string ()
+-- Said when a page has no text: what to try instead.
+pub const NO_TEXT : &str = "no readable text: the page may be built by JavaScript; its JSON API or a raw or print URL may have it"
 
-    | secrets > 0 = notes.push "{secrets} secret(s) redacted"
+-- An entry as a page: a PDF's text, or the HTML's main content.
+shown : Fetching -> Entry -> Vec String -> Effect Answer Never AppEnv
+shown f e notes =
+  | is_pdf (&e.content_type) (&e.body) =
+    read = pdf_page (&body_bytes (&e.body)) f.pages
+    | read is Err why = succeed $ failed "{e.url}: {why}"
+    | read is Ok got  =
+      (p, said) = got
+      mut all   = notes
+      all.extend said
+      delivered f p all 0 e.url
+  | _                                  =
+    -- The body first (Markdown escapes would hide a token from the rules),
+    -- then the page, for what extraction put together.
+    (body, in_body) = redacted (&e.body)
+    read            = page (&e.content_type) (&body) (&e.url) (f.selector.as_deref ())
+    | read is Err why = succeed $ failed "{e.url}: {why}"
+    | read is Ok p    = delivered f p notes in_body e.url
 
-    | total <= f.max_tokens = succeed $ done $ finished (&text) (&notes)
-    | _                     =
-      part = (head (&text) f.max_tokens).to_string ()
-      kept = tokens (&part)
-      file = "{key (&"{f.url} {f.selector.clone ().unwrap_or_default ()}")}.md"
-      (spill file text).map (move \saved ->
-        mut all = notes
-        all.push (cut_note kept total saved)
-        done $ finished (&part) (&all))
+-- The page redacted, noted, and cut to the budget, the whole text spilled.
+delivered : Fetching -> Page -> Vec String -> usize -> String -> Effect Answer Never AppEnv
+delivered f p notes in_body landed =
+  (text, in_page) = redacted (&unescaped (&composed (&p) (&f.url) (&landed)))
+  secrets   = in_body + in_page
+  total     = tokens (&text)
+  mut notes = notes
+  | p.markdown.trim ().is_empty () = notes.push $ NO_TEXT.to_string ()
+
+  | secrets > 0 = notes.push "{secrets} secret(s) redacted"
+
+  | total <= f.max_tokens = succeed $ done $ finished (&text) (&notes)
+  | _                     =
+    part  = (head (&text) f.max_tokens).to_string ()
+    kept  = tokens (&part)
+    range = f.pages.map_or (String::new ()) (\p -> " pages {p.first}-{p.last.unwrap_or 0}")
+    file  = "{key (&"{f.url} {f.selector.clone ().unwrap_or_default ()}{range}")}.md"
+    (spill file text).map (move \saved ->
+      mut all = notes
+      all.push (cut_note kept total saved)
+      done $ finished (&part) (&all))
 
 @cfg test
 import crate::memory::{Mem, asked, file, mem, ok_at, ran}
@@ -205,6 +303,7 @@ fetching url max = Fetching {
   url = url.to_string (),
   max_tokens = max,
   selector = None,
+  pages = None,
 }
 
 @cfg test
@@ -330,4 +429,93 @@ test "fetch: a page with no readable text says so"
   html = "<html><head><title>App</title></head><body><div id=root></div><script>boot()</script></body></html>"
   m = mem ([("https://app.org/".to_string (), Ok (ok_at "https://app.org/" "text/html" html None))].to_vec ()) (Vec::new ())
   a = ran (&m) $ fetch $ fetching "https://app.org/" 1000
-  assert_eq! \-> a.text \-> "# App\n\n[vweb: no readable text: the page may be built by JavaScript]\n"
+  want = "# App\n\n[vweb: {NO_TEXT}]\n"
+  assert_eq! \-> a.text \-> want
+
+@cfg test
+const CRATE_JSON : &str = r#"{"crate":{"name":"tiny","description":"A tiny crate","downloads":5,"recent_downloads":1,"max_stable_version":"1.0.0","max_version":"1.0.0"},"versions":[{"num":"1.0.0","created_at":"2026-01-01T00:00:00Z","license":"MIT"}]}"#
+
+@cfg test
+const ISSUE_JSON : &str = r#"{"title":"Broken","state":"open","user":{"login":"ann"},"body":"It fails.","comments":2,"created_at":"2026-01-01T00:00:00Z"}"#
+
+@cfg test
+const PULL_JSON : &str = r#"{"merged":false,"base":{"ref":"main"},"head":{"label":"a:b"},"additions":1,"deletions":0,"changed_files":1,"review_comments":0}"#
+
+@cfg test
+api : &str -> &str -> (String, Result Response String)
+api url body = (url.to_string (), Ok (ok_at url "application/json" body None))
+
+test "fetch: a PDF's text, a page range, and a PDF that cannot be read"
+  bytes = crate::pdf::tiny_pdf (&["Alpha text", "Beta text"])
+  body  = crate::cache::body_text "application/pdf" (&bytes)
+  m = mem ([("https://p.org/a.pdf".to_string (), Ok (ok_at "https://p.org/a.pdf" "application/pdf" (&body) None)), ("https://p.org/bad.pdf".to_string (), Ok (ok_at "https://p.org/bad.pdf" "application/pdf" "%PDF-1.4 junk" None))].to_vec ()) (Vec::new ())
+  a = ran (&m) $ fetch $ fetching "https://p.org/a.pdf" 1000
+  assert! \-> a.text.starts_with "## Page 1\n\nAlpha text" && a.text.contains "## Page 2\n\nBeta text" \-> "{a.text}"
+  two = Fetching {
+    pages = Some (crate::pdf::Pages {
+      first = 2,
+      last = None,
+    }),
+    ...fetching "https://p.org/a.pdf" 1000
+  }
+  b = ran (&m) $ fetch two
+  assert! \-> b.text.starts_with "## Page 2\n\nBeta text" && b.text.ends_with "[vweb: pages 2-2 of 2]\n" \-> "{b.text}"
+  c = ran (&m) $ fetch $ fetching "https://p.org/bad.pdf" 1000
+  assert! \-> c.error && c.text.starts_with "https://p.org/bad.pdf: the PDF could not be read" \-> "{c.text}"
+  small = Fetching {
+    pages = Some (crate::pdf::Pages {
+      first = 1,
+      last = Some 1,
+    }),
+    ...fetching "https://p.org/a.pdf" 2
+  }
+  d = ran (&m) $ fetch small
+  assert! \-> d.text.contains "all of it: /spill/" \-> "{d.text}"
+
+test "fetch: a crates.io crate through its API, with its README"
+  readme = "<h1>tiny</h1><p>See <a href=\"/crates/other\">other</a>.</p>"
+  m = mem ([
+    api "https://crates.io/api/v1/crates/tiny" CRATE_JSON,
+    ("https://static.crates.io/readmes/tiny/tiny-1.0.0.html".to_string (), Ok (ok_at "https://static.crates.io/readmes/tiny/tiny-1.0.0.html" "text/html" readme None)),
+    api "https://crates.io/api/v1/crates/broken" "<html>",
+  ].to_vec ()) (Vec::new ())
+  a = ran (&m) $ fetch $ fetching "https://crates.io/crates/tiny" 1000
+  assert! \-> a.text.starts_with "# tiny 1.0.0\nA tiny crate\n" \-> "{a.text}"
+  assert! \-> a.text.ends_with "## README\n\n# tiny\n\nSee [other](https://crates.io/crates/other).\n" \-> "{a.text}"
+  assert_eq! \-> (asked (&m))[0].1 \-> "application/json"
+  b = ran (&m) $ fetch $ fetching "https://crates.io/crates/broken" 1000
+  assert! \-> b.error && b.text.starts_with "https://crates.io/crates/broken: not crates.io JSON" \-> "{b.text}"
+  c = ran (&m) $ fetch $ fetching "https://crates.io/crates/gone" 1000
+  assert_eq! \-> c \-> failed ("https://crates.io/crates/gone: crates.io API: no route to https://crates.io/api/v1/crates/gone".to_string ())
+  d = ran (&m) $ fetch $ fetching "https://crates.io/crates/tiny/1.0.0" 1000
+  assert! \-> d.text.starts_with "# tiny 1.0.0\n" \-> "{d.text}"
+
+test "fetch: a GitHub issue and pull request with every comment; the HTML when the API refuses"
+  comments = r#"[{"user":{"login":"bo"},"created_at":"2026-01-02T00:00:00Z","body":"Same here."},{"user":{"login":"cy"},"created_at":"2026-01-03T00:00:00Z","body":"Fixed?"}]"#
+  base     = "https://api.github.com/repos/o/r"
+  m = mem ([
+    api (&"{base}/issues/1") ISSUE_JSON,
+    api (&"{base}/issues/1/comments?per_page=100&page=1") comments,
+    api (&"{base}/issues/2") ISSUE_JSON,
+    api (&"{base}/pulls/2") PULL_JSON,
+    api (&"{base}/issues/2/comments?per_page=100&page=1") comments,
+    api (&"{base}/pulls/2/reviews?per_page=100") "[]",
+    ("{base}/issues/3", Ok (Response {
+      status = 403,
+      ...ok_at (&"{base}/issues/3") "application/json" "x" None
+    })),
+    ("https://github.com/o/r/issues/3".to_string (), Ok (ok_at "https://github.com/o/r/issues/3" "text/html" PAGE None)),
+  ].to_vec ()) (Vec::new ())
+  a = ran (&m) $ fetch $ fetching "https://github.com/o/r/issues/1" 1000
+  assert! \-> a.text.starts_with "# Broken (o/r#1)\nopen issue · by @ann · opened 2026-01-01\n\nIt fails.\n\n## Comments (2)\n" \-> "{a.text}"
+  assert! \-> a.text.contains "### @cy · 2026-01-03\n\nFixed?" \-> "{a.text}"
+  assert! \-> (asked (&m)).iter ().all (\r -> r.1 == GITHUB_ACCEPT)
+  p = ran (&m) $ fetch $ fetching "https://github.com/o/r/pull/2" 1000
+  assert! \-> p.text.contains "open pull request" && p.text.contains "main <- a:b" && p.text.contains "Same here." \-> "{p.text}"
+  h = ran (&m) $ fetch $ fetching "https://github.com/o/r/issues/3" 1000
+  assert! \-> h.text.starts_with "# Notes\n" && h.text.ends_with "[vweb: GitHub API: HTTP 403 (rate-limited? 60 requests/hour without a token); the HTML page instead]\n" \-> "{h.text}"
+  s = Fetching {
+    selector = Some ("main".to_string ()),
+    ...fetching "https://github.com/o/r/issues/3" 1000
+  }
+  assert! \-> (ran (&m) (fetch s)).text.contains "## Part" \-> "a selector reads the HTML"

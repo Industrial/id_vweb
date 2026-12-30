@@ -1,0 +1,384 @@
+-- Sites whose pages say little and whose APIs say it all (pure): which URLs
+-- go to an API, the API URLs asked, and the JSON answers as Markdown.
+--
+-- - crates.io/crates/NAME[/VERSION] is a JavaScript app: its JSON API has the
+--   description, versions, downloads and links, static.crates.io the README.
+-- - github.com/OWNER/REPO/issues/N and /pull/N show only some comments in the
+--   HTML; the REST API has the body and every comment, page by page.
+
+import serde_json::Value
+import url::Url
+
+-- What the GitHub API is asked for as.
+pub const GITHUB_ACCEPT : &str = "application/vnd.github+json"
+
+-- Items per page of a GitHub list (its maximum).
+pub const PER_PAGE : u64 = 100
+
+-- Pages of one list fetched at most: 3000 comments.
+pub const MAX_PAGES : u64 = 30
+
+-- Versions listed for a crate.
+pub const VERSIONS_SHOWN : usize = 10
+
+-- An issue or a pull request.
+@derive Debug Clone PartialEq Eq
+pub data Thread
+  pub owner  String
+  pub repo   String
+  pub number u64
+  pub pull   bool
+
+@derive Debug Clone PartialEq Eq
+pub data Route
+  -- The page itself.
+  = Plain
+  -- A crate, and the version asked for, if any.
+  | Crate String (Option String)
+  | GitHub Thread
+
+-- Where a URL's content comes from.
+pub route : &str -> Route
+route url =
+  Ok u = Url::parse url else return Route::Plain
+  host = (u.host_str ()).unwrap_or ""
+  segs = ((u.path_segments ()).map (\s -> ((s.filter (\p -> !(p.is_empty ()))).map (\p -> p.to_string ())).collect ())).unwrap_or_default () : Vec String
+  | (host is "crates.io" or "www.crates.io") && segs.len () >= 2 && segs.len () <= 3 && segs[0] == "crates" = Route::Crate (segs[1].clone ()) ((segs.get 2).cloned ())
+  | host is "github.com" && segs.len () == 4 && (segs[2] == "issues" || segs[2] == "pull")               = thread_of (&segs)
+  | _                                                                                                    = Route::Plain
+
+thread_of : &[String] -> Route
+thread_of segs =
+  number = (segs[3].parse ()) : Result u64 std::num::ParseIntError
+  | number is Ok n = Route::GitHub (Thread {
+    owner = segs[0].clone (),
+    repo = segs[1].clone (),
+    number = n,
+    pull = segs[2] == "pull",
+  })
+  | _              = Route::Plain
+
+-- The API is asked with the token only on its own host.
+pub wants_token : &str -> bool
+wants_token url = url.starts_with "https://api.github.com/"
+
+-- Said after a refused API call that may be the rate limit.
+pub rate_hint : &str -> &str
+rate_hint why =
+  | why is "HTTP 403" or "HTTP 429" = " (rate-limited? 60 requests/hour without a token)"
+  | _                               = ""
+
+-- crates.io
+
+pub crate_api : &str -> String
+crate_api name = "https://crates.io/api/v1/crates/{name}"
+
+pub readme_url : &str -> &str -> String
+readme_url name version = "https://static.crates.io/readmes/{name}/{name}-{version}.html"
+
+-- What the crate's JSON says, up to its README, and the version whose README it is.
+@derive Debug Clone PartialEq Eq
+pub data CrateInfo
+  pub name    String
+  pub version String
+  pub text    String
+
+text_at : &Value -> &str -> String
+text_at v pointer = (((v.pointer pointer).and_then (\x -> x.as_str ())).unwrap_or "").to_string ()
+
+number_at : &Value -> &str -> u64
+number_at v pointer = ((v.pointer pointer).and_then (\x -> x.as_u64 ())).unwrap_or 0
+
+-- An array's strings (or its objects' `field`), joined.
+listed : &Value -> &str -> String
+listed v pointer = ((((v.pointer pointer).and_then (\x -> x.as_array ())).map (\a -> (a.iter ().filter_map (\x -> x.as_str ())).collect () : Vec &str)).unwrap_or_default ()).join ", "
+
+-- The date of an ISO timestamp.
+day : &str -> &str
+day stamp = (stamp.get (0..10)).unwrap_or stamp
+
+-- A line, when its value is there.
+line_if : &mut String -> &str -> String -> ()
+line_if out label value =
+  | !(value.is_empty ()) = out.push_str (&"- {label}: {value}\n")
+  ()
+
+-- The crate's JSON to its facts as Markdown.
+pub crate_info : &str -> Option String -> Result CrateInfo String
+crate_info body asked =
+  v        = ((serde_json::from_str body : Result Value serde_json::Error).map_err (\e -> "not crates.io JSON: {e}"))?
+  name     = text_at (&v) "/crate/name"
+  | name.is_empty () = return Err $ "not crates.io JSON: no crate".to_string ()
+
+  newest   = ((Some (text_at (&v) "/crate/max_stable_version")).filter (\s -> !(s.is_empty ()))).unwrap_or (text_at (&v) "/crate/max_version")
+  version  = asked.unwrap_or newest
+  versions = (((v.get "versions").and_then (\x -> x.as_array ())).cloned ()).unwrap_or_default ()
+  chosen   = ((versions.iter ().find (\x -> x["num"] == version.as_str ())).cloned ()).unwrap_or (Value::Null)
+  mut out  = "# {name} {version}\n"
+  desc     = (text_at (&v) "/crate/description").trim ().to_string ()
+  | !(desc.is_empty ()) = out.push_str (&"{desc}\n")
+
+  out.push '\n'
+  out.push_str (&"- Downloads: {number_at (&v) "/crate/downloads"} all-time, {number_at (&v) "/crate/recent_downloads"} in the last 90 days\n")
+  build    = (([("license", text_at (&chosen) "/license"), ("MSRV", text_at (&chosen) "/rust_version"), ("edition", text_at (&chosen) "/edition")].iter ().filter (\p -> !(p.1.is_empty ()))).map (\p -> "{p.0} {p.1}")).collect () : Vec String
+  line_if (&mut out) "Build" (build.join "; ")
+  line_if (&mut out) "Repository" (text_at (&v) "/crate/repository")
+  line_if (&mut out) "Homepage" (text_at (&v) "/crate/homepage")
+  docs     = ((Some (text_at (&v) "/crate/documentation")).filter (\s -> !(s.is_empty ()))).unwrap_or ("https://docs.rs/{name}/{version}")
+  line_if (&mut out) "Docs" docs
+  line_if (&mut out) "Keywords" (listed (&v) "/crate/keywords")
+  line_if (&mut out) "Categories" (listed (&v) "/crate/categories")
+  line_if (&mut out) "Features" (features (&chosen))
+  out.push_str (&"- Created {day (&text_at (&v) "/crate/created_at")}, updated {day (&text_at (&v) "/crate/updated_at")}\n")
+  recent   = ((versions.iter ().take VERSIONS_SHOWN).map (\x -> version_line x)).collect () : Vec String
+  line_if (&mut out) (&"Versions ({versions.len ()}, newest first)") (recent.join ", ")
+  Ok (CrateInfo {
+    name,
+    version,
+    text = out,
+  })
+
+-- "3.6.1 (2026-12-26)", marked when yanked.
+version_line : &Value -> String
+version_line x =
+  yanked =
+    | x["yanked"] == true = ", yanked"
+    | _                   = ""
+  "{text_at x "/num"} ({day (&text_at x "/created_at")}{yanked})"
+
+-- The features: `default`'s members, then every other public one.
+features : &Value -> String
+features version =
+  Some map = (version.get "features").and_then (\f -> f.as_object ()) else return String::new ()
+  default = listed version "/features/default"
+  others  = (((map.keys ()).filter (\k -> k.as_str () != "default" && !(k.starts_with '_'))).map (\k -> k.as_str ())).collect () : Vec &str
+  | default.is_empty () = others.join ", "
+  | _                   = "default = [{default}]; {others.join ", "}"
+
+-- The facts, then the README.
+pub crate_markdown : &CrateInfo -> Option String -> String
+crate_markdown info readme =
+  | readme.as_ref ().is_some_and (\r -> !(r.trim ().is_empty ())) = "{info.text}\n## README\n\n{readme.unwrap_or_default ()}"
+  | _                                                             = info.text.clone ()
+
+-- GitHub
+
+thread_base : &Thread -> String
+thread_base t = "https://api.github.com/repos/{t.owner}/{t.repo}"
+
+pub issue_api : &Thread -> String
+issue_api t = "{thread_base t}/issues/{t.number}"
+
+pub pull_api : &Thread -> String
+pull_api t = "{thread_base t}/pulls/{t.number}"
+
+-- The thread's first requests: the issue, and the pull request's own facts.
+pub first_asks : &Thread -> Vec String
+first_asks t =
+  | t.pull = [issue_api t, pull_api t].to_vec ()
+  | _      = [issue_api t].to_vec ()
+
+-- Pages for `count` items.
+pub page_count : u64 -> usize
+page_count count = (usize::try_from ((count.div_ceil PER_PAGE).min MAX_PAGES)).unwrap_or 0
+
+paged : String -> u64 -> Vec String
+paged base count = ((1..(page_count count) + 1).map (\p -> "{base}?per_page={PER_PAGE}&page={p}")).collect ()
+
+-- The lists behind the thread: the comments, and for a pull request its
+-- review comments and its reviews. `count`s come from the first answers.
+pub follow_ups : &Thread -> &Value -> &Value -> Vec String
+follow_ups t issue pull =
+  mut asks = paged "{issue_api t}/comments" (number_at issue "/comments")
+  | t.pull =
+    asks.extend (paged "{pull_api t}/comments" (number_at pull "/review_comments"))
+    asks.push "{pull_api t}/reviews?per_page={PER_PAGE}"
+
+  asks
+
+-- A JSON answer, or Null for anything else.
+pub json_of : &str -> Value
+json_of body = (serde_json::from_str body : Result Value serde_json::Error).unwrap_or (Value::Null)
+
+-- The items of a list's pages, and why some are missing.
+items : &[Result String String] -> (Vec Value, Option String)
+items pages =
+  mut all  = Vec::new ()
+  mut why  = None
+  mut it   = pages.iter ()
+  loop
+    Some page = it.next () else break
+    | page is Ok body = all.extend (((json_of body).as_array ()).cloned ().unwrap_or_default ())
+    | page is Err e   = why := Some e.clone ()
+  (all, why)
+
+-- "### @user · 2025-02-13" and the text, for a comment or a review.
+entry : &Value -> &str -> String -> String
+entry item stamp extra =
+  body = (text_at item "/body").trim ().to_string ()
+  head = "### @{text_at item "/user/login"}{extra} · {day (&text_at item stamp)}"
+  | body.is_empty () = "{head}\n"
+  | _                = "{head}\n\n{body}\n"
+
+section : &mut String -> &str -> Vec String -> ()
+section out title parts =
+  | !(parts.is_empty ()) = out.push_str (&"\n## {title}\n\n{parts.join "\n"}")
+  ()
+
+-- A review says something when it has a text or a verdict.
+said_something : &Value -> bool
+said_something review = !((text_at review "/body").trim ().is_empty ()) || text_at review "/state" != "COMMENTED"
+
+-- "on src/lib.rs:12" for a review comment.
+place : &Value -> String
+place c =
+  line = ((Some (number_at c "/line")).filter (\n -> *n > 0)).unwrap_or (number_at c "/original_line")
+  " on {text_at c "/path"}:{line}"
+
+-- The thread's facts line(s).
+facts : &Thread -> &Value -> &Value -> String
+facts t issue pull =
+  kind      =
+    | t.pull && pull["merged"] == true = "merged pull request".to_string ()
+    | t.pull                           = "{text_at issue "/state"} pull request"
+    | _                                = "{text_at issue "/state"} issue"
+  labels    = ((((issue.get "labels").and_then (\x -> x.as_array ())).map (\a -> (a.iter ().map (\l -> text_at l "/name")).collect () : Vec String)).unwrap_or_default ()).join ", "
+  closed    = text_at issue "/closed_at"
+  mut parts = [kind, "by @{text_at issue "/user/login"}", "opened {day (&text_at issue "/created_at")}"].to_vec ()
+  | !(closed.is_empty ()) = parts.push "closed {day (&closed)}"
+
+  | !(labels.is_empty ()) = parts.push "labels: {labels}"
+
+  mut out   = "{parts.join " · "}\n"
+  | t.pull = out.push_str (&"{text_at pull "/base/ref"} <- {text_at pull "/head/label"} · +{number_at pull "/additions"} -{number_at pull "/deletions"} in {number_at pull "/changed_files"} files\n")
+
+  out
+
+-- The thread as Markdown: the facts, the body, every comment, then a pull
+-- request's reviews and review comments. `rest` holds the answers to
+-- `follow_ups`, in its order; what could not be fetched is said in the note.
+pub thread_markdown : &Thread -> &Value -> &Value -> &[Result String String] -> (String, Option String)
+thread_markdown t issue pull rest =
+  c               = (page_count (number_at issue "/comments")).min (rest.len ())
+  r               = (page_count (number_at pull "/review_comments")).min (rest.len () - c)
+  (comments, w1)  = items (&rest[0..c])
+  (inline, w2)    = items (&rest[c..c + r])
+  (reviews, w3)   = items (&rest[c + r..rest.len ()])
+  body            = (text_at issue "/body").trim ().to_string ()
+  mut out         = "# {text_at issue "/title"} ({t.owner}/{t.repo}#{t.number})\n{facts t issue pull}"
+  | body.is_empty () = out.push_str "\n(no description)\n"
+  | _                = out.push_str (&"\n{body}\n")
+
+  section (&mut out) (&"Comments ({comments.len ()})") ((comments.iter ().map (\x -> entry x "/created_at" (String::new ()))).collect ())
+  section (&mut out) "Reviews" (((reviews.iter ().filter (\x -> said_something x)).map (\x -> entry x "/submitted_at" " · {text_at x "/state"}")).collect ())
+  section (&mut out) (&"Review comments ({inline.len ()})") ((inline.iter ().map (\x -> entry x "/created_at" (place x))).collect ())
+  (out, ((w1.or w2).or w3).map (\e -> "some comments could not be fetched: {e}"))
+
+@cfg test
+const CRATE : &str = r#"{"crate":{"name":"tiny","description":" A tiny crate ","downloads":1200,"recent_downloads":300,"max_version":"2.0.0-rc.1","max_stable_version":"1.1.0","repository":"https://github.com/e/tiny","homepage":null,"documentation":null,"keywords":["small","demo"],"categories":["development-tools"],"created_at":"2024-01-02T03:04:05Z","updated_at":"2026-12-01T00:00:00Z"},"versions":[{"num":"2.0.0-rc.1","created_at":"2026-12-01T00:00:00Z","yanked":false,"license":"MIT","features":{}},{"num":"1.1.0","created_at":"2026-06-01T00:00:00Z","yanked":false,"license":"MIT OR Apache-2.0","rust_version":"1.80","edition":"2021","features":{"default":["std"],"std":[],"serde":["dep:serde"],"_internal":[]}},{"num":"1.0.0","created_at":"2025-01-01T00:00:00Z","yanked":true,"license":"MIT","features":{"json":[]}}]}"#
+
+test "routes: crates.io crates and GitHub threads go to their APIs; the rest is a page"
+  assert_eq! \-> route "https://crates.io/crates/serde" \-> Route::Crate ("serde".to_string ()) None
+  assert_eq! \-> route "https://crates.io/crates/serde/1.0.0" \-> Route::Crate ("serde".to_string ()) (Some ("1.0.0".to_string ()))
+  assert_eq! \-> route "https://crates.io/crates/serde/1.0.0/dependencies/x" \-> Route::Plain
+  assert_eq! \-> route "https://crates.io/" \-> Route::Plain
+  assert_eq! \-> route "https://github.com/o/r/pull/12#discussion" \-> Route::GitHub (Thread {
+    owner = "o".to_string (),
+    repo = "r".to_string (),
+    number = 12,
+    pull = true,
+  })
+  assert_eq! \-> route "https://github.com/o/r/issues/7/" \-> Route::GitHub (Thread {
+    owner = "o".to_string (),
+    repo = "r".to_string (),
+    number = 7,
+    pull = false,
+  })
+  assert_eq! \-> route "https://github.com/o/r/issues/new" \-> Route::Plain
+  assert_eq! \-> route "https://github.com/o/r/pull/1/files" \-> Route::Plain
+  assert_eq! \-> route "not a url" \-> Route::Plain
+  assert! \-> wants_token "https://api.github.com/repos/o/r"
+  assert! \-> !(wants_token "https://github.com/o/r")
+
+test "a crate's JSON: its facts, the stable version unless one is asked"
+  info = (crate_info CRATE None).expect "a crate"
+  assert_eq! \-> info.version \-> "1.1.0"
+  want = "# tiny 1.1.0\nA tiny crate\n\n- Downloads: 1200 all-time, 300 in the last 90 days\n- Build: license MIT OR Apache-2.0; MSRV 1.80; edition 2021\n- Repository: https://github.com/e/tiny\n- Docs: https://docs.rs/tiny/1.1.0\n- Keywords: small, demo\n- Categories: development-tools\n- Features: default = [std]; serde, std\n- Created 2024-01-02, updated 2026-12-01\n- Versions (3, newest first): 2.0.0-rc.1 (2026-12-01), 1.1.0 (2026-06-01), 1.0.0 (2025-01-01, yanked)\n"
+  assert_eq! \-> info.text \-> want
+  old = (crate_info CRATE (Some ("1.0.0".to_string ()))).expect "a crate"
+  assert! \-> old.text.contains "- Features: json\n" && old.text.starts_with "# tiny 1.0.0\n" \-> "{old.text}"
+  full = "{want}\n## README\n\nHello\n"
+  assert_eq! \-> crate_markdown (&info) (Some ("Hello\n".to_string ())) \-> full
+  assert_eq! \-> crate_markdown (&info) (Some (" ".to_string ())) \-> want
+  assert_eq! \-> crate_markdown (&info) None \-> want
+  bare = (crate_info r#"{"crate":{"name":"b","max_stable_version":"","max_version":"0.1.0"}}"# None).expect "a crate"
+  assert! \-> bare.text.starts_with "# b 0.1.0\n\n- Downloads: 0" \-> "{bare.text}"
+  assert! \-> (crate_info "{{}}" None).is_err ()
+  assert! \-> (crate_info "<html>" None).is_err ()
+  assert_eq! \-> crate_api "a" \-> "https://crates.io/api/v1/crates/a"
+  assert_eq! \-> readme_url "a" "1.0.0" \-> "https://static.crates.io/readmes/a/a-1.0.0.html"
+
+@cfg test
+issue_json : u64 -> String
+issue_json comments = format! \-> r#"{{"title":"It breaks","state":"closed","user":{{"login":"ann"}},"labels":[{{"name":"bug"}}],"body":"Steps here.","comments":{comments},"created_at":"2025-02-13T21:47:06Z","closed_at":"2025-02-18T20:11:47Z"}}"#
+
+@cfg test
+comments_json : usize -> String
+comments_json n =
+  each = ((0..n).map (\i -> format! \-> r#"{{"user":{{"login":"u{i}"}},"created_at":"2025-02-14T00:00:00Z","body":"c{i}"}}"#)).collect () : Vec String
+  "[{each.join ","}]"
+
+test "an issue: the facts, the body and every comment, across pages"
+  t = Thread {
+    owner = "o".to_string (),
+    repo = "r".to_string (),
+    number = 7,
+    pull = false,
+  }
+  issue = json_of (&issue_json 101)
+  asks  = follow_ups (&t) (&issue) (&Value::Null)
+  assert_eq! \-> asks \-> [
+    "https://api.github.com/repos/o/r/issues/7/comments?per_page=100&page=1".to_string (),
+    "https://api.github.com/repos/o/r/issues/7/comments?per_page=100&page=2".to_string (),
+  ].to_vec ()
+  assert_eq! \-> first_asks (&t) \-> ["https://api.github.com/repos/o/r/issues/7".to_string ()].to_vec ()
+  (text, note) = thread_markdown (&t) (&issue) (&Value::Null) (&[Ok (comments_json 100), Ok (comments_json 1)])
+  assert_eq! \-> note \-> None
+  assert! \-> text.starts_with "# It breaks (o/r#7)\nclosed issue · by @ann · opened 2025-02-13 · closed 2025-02-18 · labels: bug\n\nSteps here.\n\n## Comments (101)\n\n### @u0 · 2025-02-14\n\nc0\n" \-> "{text}"
+  (_, why) = thread_markdown (&t) (&issue) (&Value::Null) (&[Ok (comments_json 100), Err ("HTTP 500".to_string ())])
+  assert_eq! \-> why \-> Some ("some comments could not be fetched: HTTP 500".to_string ())
+  quiet = json_of r#"{"title":"Q","state":"open","user":{"login":"b"},"body":null,"comments":0,"created_at":"2025-01-01T00:00:00Z","closed_at":null}"#
+  (q, _) = thread_markdown (&t) (&quiet) (&Value::Null) (&[])
+  assert_eq! \-> q \-> "# Q (o/r#7)\nopen issue · by @b · opened 2025-01-01\n\n(no description)\n"
+  assert_eq! \-> page_count 0 \-> 0
+  assert_eq! \-> page_count 100000 \-> 30
+
+test "a pull request: its branches and size, reviews with something to say, review comments"
+  t = Thread {
+    owner = "o".to_string (),
+    repo = "r".to_string (),
+    number = 9,
+    pull = true,
+  }
+  issue = json_of (&issue_json 1)
+  pull  = json_of r#"{"merged":true,"base":{"ref":"main"},"head":{"label":"me:fix"},"additions":10,"deletions":2,"changed_files":3,"review_comments":1}"#
+  asks  = follow_ups (&t) (&issue) (&pull)
+  assert_eq! \-> asks \-> [
+    "https://api.github.com/repos/o/r/issues/9/comments?per_page=100&page=1".to_string (),
+    "https://api.github.com/repos/o/r/pulls/9/comments?per_page=100&page=1".to_string (),
+    "https://api.github.com/repos/o/r/pulls/9/reviews?per_page=100".to_string (),
+  ].to_vec ()
+  assert_eq! \-> (first_asks (&t)).len () \-> 2
+  inline  = r#"[{"user":{"login":"rev"},"created_at":"2025-02-15T00:00:00Z","path":"src/a.rs","line":null,"original_line":12,"body":"nit"}]"#
+  reviews = r#"[{"user":{"login":"rev"},"submitted_at":"2025-02-16T00:00:00Z","state":"APPROVED","body":""},{"user":{"login":"x"},"submitted_at":"2025-02-16T00:00:00Z","state":"COMMENTED","body":""}]"#
+  (text, note) = thread_markdown (&t) (&issue) (&pull) (&[Ok (comments_json 1), Ok (inline.to_string ()), Ok (reviews.to_string ())])
+  assert_eq! \-> note \-> None
+  want = "# It breaks (o/r#9)\nmerged pull request · by @ann · opened 2025-02-13 · closed 2025-02-18 · labels: bug\nmain <- me:fix · +10 -2 in 3 files\n\nSteps here.\n\n## Comments (1)\n\n### @u0 · 2025-02-14\n\nc0\n\n## Reviews\n\n### @rev · APPROVED · 2025-02-16\n\n## Review comments (1)\n\n### @rev on src/a.rs:12 · 2025-02-15\n\nnit\n"
+  assert_eq! \-> text \-> want
+  open = json_of r#"{"merged":false}"#
+  (o, _) = thread_markdown (&t) (&issue) (&open) (&[])
+  assert! \-> o.contains "\nclosed pull request · " \-> "{o}"
+
+test "a refusal that may be the rate limit says so"
+  assert_eq! \-> rate_hint "HTTP 403" \-> " (rate-limited? 60 requests/hour without a token)"
+  assert_eq! \-> rate_hint "HTTP 404" \-> ""

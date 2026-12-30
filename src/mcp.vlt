@@ -9,6 +9,7 @@ import id_effect::{Effect, Never, succeed}
 import serde_json::{Map, Value}
 
 import crate::cli::{DEFAULT_LIMIT, DEFAULT_MAX_TOKENS, Fetching, MAX_LIMIT, MAX_TOKENS, Searching, number}
+import crate::pdf::{Pages, pages_of}
 import crate::ports::AppEnv
 import crate::tools::{Answer, Settings, Tool, run}
 
@@ -18,9 +19,9 @@ pub const PROTOCOL : &str = "2025-06-18"
 -- A request line longer than this is refused unread.
 pub const MAX_MESSAGE_BYTES : usize = 1048576
 
-pub const INSTRUCTIONS : &str = "vweb is the default for the web: search (SearXNG: title, URL and a one-line snippet per hit, deduplicated) and fetch (a page's main content as Markdown, secret-looking strings redacted, cached with revalidation; past max_tokens the rest is saved to a file whose path is given). WebSearch, WebFetch, mcp__fetch__fetch and mcp__searxng__* are retired in favour of these."
+pub const INSTRUCTIONS : &str = "vweb is the default for the web: search (SearXNG: title, URL and a one-line snippet per hit, deduplicated) and fetch (a page's main content as Markdown, a PDF's text, crates.io crates and GitHub issues/PRs with every comment via their APIs; secret-looking strings redacted, cached with revalidation; past max_tokens the rest is saved to a file whose path is given). WebSearch, WebFetch, mcp__fetch__fetch and mcp__searxng__* are retired in favour of these."
 
-pub const TOOLS : &str = r#"[{"name":"search","description":"Search the web (SearXNG). One block per hit: number and title, URL, one-line snippet; one hit per page.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"What to search for"},"limit":{"type":"integer","minimum":1,"maximum":50,"description":"Hits to return (default 10)"}},"required":["query"]}},{"name":"fetch","description":"Fetch a URL: the page's main content as Markdown (readability), secrets redacted. Over max_tokens, the head is returned and the whole text saved to a file whose path is given.","inputSchema":{"type":"object","properties":{"url":{"type":"string","description":"An http(s) URL"},"max_tokens":{"type":"integer","minimum":1,"description":"Most tokens returned inline (default 6000)"},"selector":{"type":"string","description":"A CSS selector: only what it matches, instead of the readable content"}},"required":["url"]}}]"#
+pub const TOOLS : &str = r#"[{"name":"search","description":"Search the web (SearXNG). One block per hit: number and title, URL, one-line snippet; one hit per page.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"What to search for"},"limit":{"type":"integer","minimum":1,"maximum":50,"description":"Hits to return (default 10)"}},"required":["query"]}},{"name":"fetch","description":"Fetch a URL: the page's main content as Markdown (readability), a PDF's text, a crates.io crate or a GitHub issue/PR (body and every comment) through its API; secrets redacted. Over max_tokens, the head is returned and the whole text saved to a file whose path is given.","inputSchema":{"type":"object","properties":{"url":{"type":"string","description":"An http(s) URL"},"max_tokens":{"type":"integer","minimum":1,"description":"Most tokens returned inline (default 6000)"},"selector":{"type":"string","description":"A CSS selector: only what it matches, instead of the readable content"},"pages":{"type":"string","description":"A PDF's pages: N, N-M or N- (default all)"}},"required":["url"]}}]"#
 
 pair : &str -> Value -> (String, Value)
 pair k v = (k.to_string (), v)
@@ -58,6 +59,12 @@ number_arg args k max default =
   | args.get k is Some v && !(v.is_null ()) = number (&(v.to_string ()).trim_matches '"') k max
   | _                                       = Ok default
 
+-- A PDF's pages, if asked: "2-5" or a number.
+pages_arg : &Value -> Result (Option Pages) String
+pages_arg args =
+  | args.get "pages" is Some v && !(v.is_null ()) = (pages_of (&(v.to_string ()).trim_matches '"')).map Some
+  | _                                            = Ok None
+
 -- `tools/call`'s name and arguments to a tool.
 pub tool_of : &Value -> Result Tool String
 tool_of params =
@@ -76,6 +83,7 @@ tool_of params =
       url,
       max_tokens = (number_arg args "max_tokens" MAX_TOKENS DEFAULT_MAX_TOKENS)?,
       selector = text_arg args "selector",
+      pages = (pages_arg args)?,
     })
     | _                               = Err $ "fetch needs a url".to_string ()
   | name is ""       = Err $ "tools/call needs a name".to_string ()
@@ -179,7 +187,18 @@ test "the arguments: defaults, bounds and what is missing"
     url = "u".to_string (),
     max_tokens = DEFAULT_MAX_TOKENS,
     selector = Some ("main".to_string ()),
+    pages = None,
   }))
+  assert_eq! \-> tool_of (&args r#"{"name":"fetch","arguments":{"url":"u","pages":3}}"#) \-> Ok (Tool::Fetch (Fetching {
+    url = "u".to_string (),
+    max_tokens = DEFAULT_MAX_TOKENS,
+    selector = None,
+    pages = Some (Pages {
+      first = 3,
+      last = Some 3,
+    }),
+  }))
+  assert_eq! \-> tool_of (&args r#"{"name":"fetch","arguments":{"url":"u","pages":"0"}}"#) \-> Err ("pages takes N, N-M or N- (from 1), not 0".to_string ())
   assert_eq! \-> tool_of (&args r#"{"name":"search","arguments":{"query":"q","limit":0}}"#) \-> Err ("limit takes a number from 1 to 50, not 0".to_string ())
   assert_eq! \-> tool_of (&args r#"{"name":"search","arguments":{"query":" "}}"#) \-> Err ("search needs a query".to_string ())
   assert_eq! \-> tool_of (&args r#"{"name":"fetch"}"#) \-> Err ("fetch needs a url".to_string ())

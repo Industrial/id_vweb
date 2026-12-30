@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- fetch: PDF text, by page (`--pages`).
+- fetch: crates.io crates and GitHub issues and pull requests through their APIs, every comment included.
+- fetch: links resolved against the page's URL.
+
 ## 0.1.0
 
 First release.

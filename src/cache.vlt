@@ -100,6 +100,17 @@ settle stored got now =
     })
     | _                                   = Err "HTTP {r.status}"
 
+-- A response body as the text kept for it: UTF-8, or for a PDF one char per
+-- byte (Latin-1), so that its bytes survive the cache and come back whole.
+pub body_text : &str -> &[u8] -> String
+body_text content_type bytes =
+  | content_type.contains "pdf" || bytes.starts_with (&"%PDF-".as_bytes ()) = (bytes.iter ().map (\b -> char::from (*b))).collect ()
+  | _                                                                        = (String::from_utf8_lossy bytes).into_owned ()
+
+-- The bytes of a body kept by `body_text` for a PDF.
+pub body_bytes : &str -> Vec u8
+body_bytes text = (text.chars ().filter_map (\c -> (u8::try_from c).ok ())).collect ()
+
 -- A file name for a URL: FNV-1a, 64 bits, in hex.
 pub key : &str -> String
 key url =
@@ -215,3 +226,10 @@ test "keys are stable hex"
   assert_eq! \-> key "" \-> "cbf29ce484222325"
   assert_eq! \-> (key "https://a").len () \-> 16
   assert! \-> key "https://a" != key "https://b"
+
+test "a PDF body survives as one char per byte; other bodies are UTF-8"
+  raw = [37u8, 80, 68, 70, 45, 0, 200, 255].to_vec ()
+  kept = body_text "application/octet-stream" (&raw)
+  assert_eq! \-> body_bytes (&kept) \-> raw
+  assert_eq! \-> body_bytes (&body_text "application/pdf" (&[1u8, 250])) \-> [1u8, 250].to_vec ()
+  assert_eq! \-> body_text "text/html" (&"héllo".as_bytes ()) \-> "héllo"

@@ -5,6 +5,7 @@
 
 import dom_smoothie::dom_query::{Document, Selection}
 import dom_smoothie::{Config, Readability, TextMode}
+import url::Url
 
 @derive Debug Clone PartialEq Eq
 pub data Page
@@ -21,6 +22,10 @@ pub is_html : &str -> &str -> bool
 is_html content_type body =
   start = ((body.trim_start ().chars ().take 14).collect () : String).to_lowercase ()
   content_type.contains "html" || start.starts_with "<!doctype html" || start.starts_with "<html"
+
+-- A PDF, by its type or its first bytes.
+pub is_pdf : &str -> &str -> bool
+is_pdf content_type body = content_type.contains "pdf" || body.starts_with "%PDF-"
 
 pub is_text : &str -> bool
 is_text ct = ct.is_empty () || ct.starts_with "text/" || ["json", "xml", "javascript", "markdown", "yaml", "toml"].iter ().any (\k -> ct.contains (*k))
@@ -47,21 +52,35 @@ tidy text =
 markdown_of : &Selection -> String
 markdown_of sel = ((sel.nodes ().iter ().map (\n -> (n.md None).to_string ())).collect () : Vec String).join "\n\n"
 
--- The document without what no agent reads.
-cleaned : &str -> Document
-cleaned html =
+-- Every link resolved against the page's URL (or its <base href>), so it
+-- still leads somewhere once the text is read out of the page.
+pub resolve_links : &Document -> &str -> ()
+resolve_links doc url =
+  Ok page = Url::parse url else return ()
+  base    = ((doc.base_uri ()).and_then (\b -> (page.join (&b)).ok ())).unwrap_or page
+  links   = doc.select "a[href]"
+  mut it  = links.nodes ().iter ()
+  loop
+    Some node = it.next () else break
+    | ((node.attr "href").and_then (\h -> (base.join (&h)).ok ())) is Some abs = node.set_attr "href" (abs.as_str ())
+  ()
+
+-- The document without what no agent reads, its links absolute.
+cleaned : &str -> &str -> Document
+cleaned html url =
   doc = Document::from html
   (doc.select NOISE).remove ()
   -- A link within the page is its text; a title attribute is not read.
   (doc.select "a[href^='#']").rename "span"
   (doc.select "[title]").remove_attr "title"
+  resolve_links (&doc) url
   doc
 
 -- The page's own main region without its chrome, if it marks one: its one
 -- article, when it holds exactly one.
-pub landmark : &str -> Option String
-landmark html =
-  doc = cleaned html
+pub landmark : &str -> &str -> Option String
+landmark html url =
+  doc = cleaned html url
   (doc.select CHROME).remove ()
   main     = (doc.select "main, [role=main]").first ()
   articles = main.select "article"
@@ -70,11 +89,16 @@ landmark html =
   | _                       = None
 
 -- The body without its chrome: what is read when nothing else is found.
-body_markdown : &str -> String
-body_markdown html =
-  doc = cleaned html
+body_markdown : &str -> &str -> String
+body_markdown html url =
+  doc = cleaned html url
   (doc.select CHROME).remove ()
   tidy $ &markdown_of (&doc.select "body")
+
+-- A whole HTML fragment (a README, say) as Markdown, its links resolved
+-- against `url`.
+pub fragment : &str -> &str -> String
+fragment html url = tidy $ &markdown_of (&(cleaned html url).select "body")
 
 -- Readability's article, unless it kept under 70% of the main region's text:
 -- then it dropped content (rustdoc's signatures, say) and the region is read.
@@ -109,7 +133,7 @@ readable doc url =
 -- An HTML page's main content, or the matches of `selector`.
 pub html_page : &str -> &str -> Option (&str) -> Result Page String
 html_page html url selector =
-  doc   = cleaned html
+  doc   = cleaned html url
   title = ((doc.select "title").text ()).trim ().to_string ()
   | selector is Some sel =
     | doc.try_select sel is Some found = Ok (Page {
@@ -118,10 +142,10 @@ html_page html url selector =
     })
     | _                                = Err "the selector {sel} matches nothing on the page"
   | _                    =
-    p = chosen (readable doc url) (landmark html) (title.clone ())
+    p = chosen (readable doc url) (landmark html url) (title.clone ())
     | p.markdown.trim ().is_empty () = Ok (Page {
       title,
-      markdown = body_markdown html,
+      markdown = body_markdown html url,
     })
     | _                              = Ok p
 
@@ -129,7 +153,6 @@ html_page html url selector =
 pub page : &str -> &str -> &str -> Option (&str) -> Result Page String
 page content_type body url selector =
   | is_html content_type body   = html_page body url selector
-  | content_type.contains "pdf" = Err $ "a PDF: vweb 0.1 does not extract PDF text".to_string ()
   | is_text content_type        = Ok (Page {
     title = String::new (),
     markdown = body.to_string (),
@@ -146,7 +169,10 @@ test "content types: HTML by type or by its first bytes; text as it is"
     markdown = "a\nb".to_string (),
   })
   assert! \-> (page "application/json" "{{}}" "u" None).is_ok ()
-  assert_eq! \-> page "application/pdf" "%PDF" "u" None \-> Err ("a PDF: vweb 0.1 does not extract PDF text".to_string ())
+  assert_eq! \-> page "application/pdf" "%PDF" "u" None \-> Err ("application/pdf is not text".to_string ())
+  assert! \-> is_pdf "application/pdf" ""
+  assert! \-> is_pdf "application/octet-stream" "%PDF-1.4"
+  assert! \-> !(is_pdf "text/html" "<p>%PDF-")
   assert_eq! \-> page "image/png" "x" "u" None \-> Err ("image/png is not text".to_string ())
 
 test "tidy squeezes blank runs and trailing spaces"
@@ -171,3 +197,14 @@ test "a page without an article falls back to its body, without the chrome"
 test "readability that finds nothing is no page"
   assert_eq! \-> readable (Document::from "") "https://e.org/" \-> None
   assert_eq! \-> readable (Document::from "<html><body><p> </p></body></html>") "https://e.org/" \-> None
+
+test "links are resolved against the page, or its <base href>"
+  html = "<html><head><title>L</title></head><body><main><p><a href=\"/docs/a\">root</a> <a href=\"b.html\">rel</a> <a href=\"https://x.org/\">abs</a> <a href=\"#top\">here</a></p></main></body></html>"
+  got  = (html_page html "https://e.org/guide/intro" (Some "main")).expect "page"
+  assert_eq! \-> got.markdown \-> "[root](https://e.org/docs/a) [rel](https://e.org/guide/b.html) [abs](https://x.org/) here\n"
+  based = "<html><head><base href=\"https://cdn.org/v2/\"></head><body><div id=x><a href=\"c\">c</a></div></body></html>"
+  b     = (html_page based "https://e.org/" (Some "#x")).expect "page"
+  assert_eq! \-> b.markdown \-> "[c](https://cdn.org/v2/c)\n"
+  kept = (html_page "<html><body><div id=x><a href=\"c\">c</a></div></body></html>" "not a url" (Some "#x")).expect "page"
+  assert_eq! \-> kept.markdown \-> "[c](c)\n"
+  assert_eq! \-> fragment "<h1>R</h1><p><a href=\"x\">x</a></p>" "https://crates.io/crates/a" \-> "# R\n\n[x](https://crates.io/crates/x)\n"
