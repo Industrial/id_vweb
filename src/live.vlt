@@ -11,16 +11,17 @@ import std::fs::{DirBuilder, OpenOptions, Permissions}
 import std::io::{BufRead, Write}
 import std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt}
 import std::path::{Path, PathBuf}
-import std::process::ExitCode
-import std::sync::Arc
+import std::process::{Command, ExitCode, Stdio}
+import std::sync::{Arc, OnceLock}
 import std::sync::atomic::{AtomicU8, Ordering}
 import std::time::{Duration, SystemTime, UNIX_EPOCH}
 
 import id_effect::{Effect, Layer, Never, sync}
 import ureq::ResponseExt
 
+import crate::adapters::wants_token
 import crate::app::program
-import crate::cache::{Request, Response}
+import crate::cache::{Request, Response, body_text}
 import crate::ports::{AppEnv, Clock, Disk, Exit, Exiting, Http, Input, Lines, Printer, Stderr, Stdout, Store, Time, Web, World, env}
 import crate::search::SEARXNG
 import crate::tools::Settings
@@ -85,8 +86,35 @@ instance Lines StdinLines
   next it = sync $ move \-> line_of (std::io::stdin ().lock ())
 
 -- HTTP over ureq. Any status is a response (the cache decides what it means).
+-- The GitHub API is asked with a token from `gh` when gh is set up (asked once,
+-- on the first API call); it goes to no other host and is never printed.
 data LiveWeb
-  agent ureq::Agent
+  agent     ureq::Agent
+  token     (Arc (OnceLock (Option String)))
+  token_cmd (Vec String)
+
+-- The command that prints the token: gh's, for `user`.
+pub gh_command : Option String -> Vec String
+gh_command user = (["gh", "auth", "token", "--user", &user.unwrap_or ("Industrial".to_string ())].map (\s -> s.to_string ())).to_vec ()
+
+-- What `cmd` prints, when it succeeds with something to say.
+pub token_of : &[String] -> Option String
+token_of cmd =
+  Some (prog, args) = cmd.split_first () else return None
+  mut c = Command::new prog
+  c.args args
+  c.stdin (Stdio::null ())
+  c.stderr (Stdio::null ())
+  out  = ((c.output ()).ok ())?
+  text = (String::from_utf8_lossy (&out.stdout)).trim ().to_string ()
+  | out.status.success () && !(text.is_empty ()) = Some text
+  | _                                            = None
+
+-- The token for `url`: only the GitHub API gets one.
+pub auth_for : &OnceLock (Option String) -> &[String] -> &str -> Option String
+auth_for token cmd url =
+  | wants_token url = (token.get_or_init (\-> token_of cmd)).clone ()
+  | _               = None
 
 pub web_agent : ureq::Agent
 web_agent =
@@ -96,9 +124,11 @@ web_agent =
 header_of : &ureq::http::Response ureq::Body -> &str -> Option String
 header_of resp name = (((resp.headers ()).get name).and_then (\v -> v.to_str ().ok ())).map (\s -> s.to_string ())
 
-pub got : &ureq::Agent -> &Request -> &str -> Result Response String
-got agent req accept =
+pub got : &ureq::Agent -> &Request -> &str -> Option String -> Result Response String
+got agent req accept auth =
   mut call = (agent.get (&req.url)).header "Accept" accept
+  | &auth is Some t = call := call.header "Authorization" "Bearer {t}"
+
   | &req.etag is Some e = call := call.header "If-None-Match" e
 
   | &req.modified is Some m = call := call.header "If-Modified-Since" m
@@ -115,15 +145,17 @@ got agent req accept =
     url = landed,
     etag,
     modified,
+    body = body_text (&kind) (&bytes?),
     content_type = kind,
-    body = (String::from_utf8_lossy (&bytes?)).into_owned (),
   })
 
 instance Web LiveWeb
   get : &Self -> Request -> String -> Effect (Result Response String) Never
   get it req accept =
-    web = it.agent.clone ()
-    sync $ move \-> got (&web) (&req) (&accept)
+    web   = it.agent.clone ()
+    token = Arc::clone $ &it.token
+    cmd   = it.token_cmd.clone ()
+    sync $ move \-> got (&web) (&req) (&accept) (auth_for (&token) (&cmd) (&req.url))
 
 -- The cache directory: entries as `<key>.json`, spills under `spill/`. It may
 -- hold anything a page said, so it is private: 0700, its files 0600.
@@ -187,8 +219,8 @@ instance Clock SystemClock
   now it = sync $ move \-> (((SystemTime::now ()).duration_since UNIX_EPOCH).unwrap_or_default ()).as_secs ()
 
 -- The live environment, its status kept in `code`, its cache in `dir`.
-pub layer : Arc AtomicU8 -> PathBuf -> Layer AppEnv Never
-layer code dir = Layer::succeed $ env $ World {
+pub layer : Arc AtomicU8 -> PathBuf -> Vec String -> Layer AppEnv Never
+layer code dir token_cmd = Layer::succeed $ env $ World {
   out = Stdout {
     inner = Arc::new StdoutPrinter,
   },
@@ -206,6 +238,8 @@ layer code dir = Layer::succeed $ env $ World {
   http = Http {
     inner = Arc::new (LiveWeb {
       agent = web_agent,
+      token = Arc::new $ OnceLock::new (),
+      token_cmd,
     }),
   },
   store = Store {
@@ -230,7 +264,7 @@ start =
     searxng = (env_of "VWEB_SEARXNG").unwrap_or (SEARXNG.to_string ()),
   }
   dir      = cache_dir (env_of "XDG_CACHE_HOME") (env_of "HOME")
-  _ran     = ((program settings (args.collect ())).provide_layer (layer (Arc::clone $ &code) dir)).block_on ()
+  _ran     = ((program settings (args.collect ())).provide_layer (layer (Arc::clone $ &code) dir (gh_command (env_of "VWEB_GH_USER")))).block_on ()
   ExitCode::from $ code.load Ordering::SeqCst
 
 -- A loopback server for the tests: answers each connection with the next
@@ -281,7 +315,7 @@ test "HTTP: the response's status, headers and body; a conditional request; a re
     url = "{base}/page",
     etag = None,
     modified = None,
-  }) "text/html").expect "a response"
+  }) "text/html" None).expect "a response"
   assert_eq! \-> first.status \-> 200
   assert_eq! \-> first.body \-> "<p>hi</p>"
   assert_eq! \-> first.etag \-> Some ("\"v1\"".to_string ())
@@ -290,13 +324,13 @@ test "HTTP: the response's status, headers and body; a conditional request; a re
     url = "{base}/page",
     etag = first.etag.clone (),
     modified = first.modified.clone (),
-  }) "text/html").expect "a response"
+  }) "text/html" None).expect "a response"
   assert_eq! \-> again.status \-> 304
   moved = (got (&web) (&Request {
     url = "{base}/here",
     etag = None,
     modified = None,
-  }) "*/*").expect "a response"
+  }) "*/*" None).expect "a response"
   assert_eq! \-> moved.body \-> "moved"
   there = "{base}/there"
   assert_eq! \-> moved.url \-> there
@@ -311,7 +345,7 @@ test "HTTP: nothing listening is an error, not a panic"
     url = "http://127.0.0.1:{port}/",
     etag = None,
     modified = None,
-  }) "*/*"
+  }) "*/*" None
   assert! \-> got_.is_err ()
 
 test "the cache directory: entries and spills, private, read back"
@@ -363,6 +397,8 @@ test "the live Web capability answers through ureq"
   port   = closed.port ()
   web    = LiveWeb {
     agent = web_agent,
+    token = Arc::new $ OnceLock::new (),
+    token_cmd = Vec::new (),
   }
   got_ = ((web.get (Request {
     url = "http://127.0.0.1:{port}/",
@@ -370,3 +406,29 @@ test "the live Web capability answers through ureq"
     modified = None,
   }) ("*/*".to_string ())).block_on ().into_result ()).expect "ran"
   assert! \-> got_.is_err ()
+
+test "HTTP: a token goes as a bearer header; a PDF body keeps its bytes"
+  pdf_body = "%PDF-1.4 \u{00e9}"
+  (base, heard) = served ([reply "200 OK\r\nContent-Type: application/pdf" pdf_body].to_vec ())
+  r = (got (&web_agent) (&Request {
+    url = "{base}/x.pdf",
+    etag = None,
+    modified = None,
+  }) "*/*" (Some ("tok".to_string ()))).expect "a response"
+  assert_eq! \-> crate::cache::body_bytes (&r.body) \-> pdf_body.as_bytes ().to_vec ()
+  requests = (heard.lock ().expect "the requests").clone ()
+  assert! \-> requests[0].to_lowercase ().contains "authorization: bearer tok" \-> "{requests[0]}"
+
+test "the GitHub token: gh's output, asked once, for the API only"
+  printing = (["printf", " tok\n"].map (\s -> s.to_string ())).to_vec ()
+  assert_eq! \-> token_of (&printing) \-> Some ("tok".to_string ())
+  assert_eq! \-> token_of (&["false".to_string ()]) \-> None
+  assert_eq! \-> token_of (&["true".to_string ()]) \-> None
+  assert_eq! \-> token_of (&["/nonexistent/gh".to_string ()]) \-> None
+  assert_eq! \-> token_of (&[]) \-> None
+  cell = OnceLock::new ()
+  assert_eq! \-> auth_for (&cell) (&printing) "https://github.com/o/r" \-> None
+  assert_eq! \-> auth_for (&cell) (&printing) "https://api.github.com/repos/o/r" \-> Some ("tok".to_string ())
+  assert_eq! \-> auth_for (&cell) (&[]) "https://api.github.com/repos/o/r" \-> Some ("tok".to_string ())
+  assert_eq! \-> gh_command None \-> (["gh", "auth", "token", "--user", "Industrial"].map (\s -> s.to_string ())).to_vec ()
+  assert_eq! \-> (gh_command (Some ("me".to_string ())))[4] \-> "me"

@@ -2,7 +2,8 @@
 //!
 //! The source is Voltaic on id_effect:
 //! - `src/cli.vlt`: the command line (pure).
-//! - `src/search.vlt`, `src/extract.vlt`, `src/redact.vlt`, `src/budget.vlt`,
+//! - `src/search.vlt`, `src/extract.vlt`, `src/pdf.vlt`, `src/adapters.vlt`,
+//!   `src/redact.vlt`, `src/budget.vlt`,
 //!   `src/cache.vlt`: the decisions (pure).
 //! - `src/ports.vlt`: the capabilities: stdout, stderr, the exit status, stdin,
 //!   HTTP, the cache directory, the clock.
@@ -38,7 +39,7 @@ macro_rules! voltaic {
 }
 
 voltaic!(
-    cli, search, extract, redact, budget, cache, ports, tools, mcp, app, live
+    cli, search, extract, pdf, adapters, redact, budget, cache, ports, tools, mcp, app, live
 );
 
 #[cfg(test)]
