@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.4 - 2026-12-30
+
+### Fixes and other changes
+
+- chore(deps): bump 2 dependencies to their latest releases (#15) (c482100)
+
 ## 0.1.3 - 2026-12-30
 
 - mcp: half the per-session instructions and tool definitions, behaviour unchanged (#12).
