@@ -8,7 +8,7 @@ license = "MIT"
 repository = "https://github.com/Industrial/id_vweb"
 homepage = "https://github.com/Industrial/id_vweb"
 readme = "README.md"
-keywords = ["cli", "voltaic", "id_effect"]
+keywords = ["cli", "voltaic", "id_effect", "mcp", "web"]
 categories = ["command-line-utilities"]
 # The crate is the Rust and Voltaic sources; the Nix and devenv files are for
 # the repository, not for crates.io.
@@ -28,6 +28,14 @@ build = "build.rs"
 [dependencies]
 # One id_effect version per build (types do not unify across versions): pinned exactly.
 id_effect = { version = "=0.13.0", default-features = false }
+# readability.js in Rust: the main content, as Markdown; dom_query (re-exported) for selectors.
+dom_smoothie = "=0.20.0"
+# The gitleaks-style secret rules.
+regex = "1"
+# SearXNG answers, the cache entries and the MCP wire.
+serde_json = "1"
+# HTTP: timeouts, capped redirects and body size; rustls.
+ureq = "=3.5.2"
 
 # Voltaic as a library: build.rs compiles src/*.vlt to Rust. The published
 # crates ship their generated Rust, so no voltaic binary or bootstrap is needed.

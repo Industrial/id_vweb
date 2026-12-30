@@ -1,22 +1,44 @@
--- The real capabilities: stdout, stderr and the exit status. Plus the program
--- edge: one layer that provides them, and `start`, which runs the program and
--- returns the status it set.
+-- The real capabilities: stdout, stderr, the exit status, stdin's lines, HTTP
+-- (ureq: timeouts, redirects and the body size capped), the cache directory
+-- and the clock. Plus the program edge: one layer that provides them, and
+-- `start`, which runs the program and returns the status it set.
 --
 -- This is the only file that touches the machine. Its tests run against the
--- real machine; the program is tested on in-memory capabilities in `app.vlt`.
+-- real machine (a loopback server, a scratch directory); the program is
+-- tested on in-memory capabilities (`memory.vlt`).
 
-import std::io::Write
+import std::fs::{DirBuilder, OpenOptions, Permissions}
+import std::io::{BufRead, Write}
+import std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt}
+import std::path::{Path, PathBuf}
 import std::process::ExitCode
 import std::sync::Arc
 import std::sync::atomic::{AtomicU8, Ordering}
+import std::time::{Duration, SystemTime, UNIX_EPOCH}
 
 import id_effect::{Effect, Layer, Never, sync}
+import ureq::ResponseExt
 
 import crate::app::program
-import crate::ports::{AppEnv, Exit, Exiting, Printer, Stderr, Stdout, env}
+import crate::cache::{Request, Response}
+import crate::ports::{AppEnv, Clock, Disk, Exit, Exiting, Http, Input, Lines, Printer, Stderr, Stdout, Store, Time, Web, World, env}
+import crate::search::SEARXNG
+import crate::tools::Settings
 
 -- A program that dies (a panic) never sets a status: it exits with this.
 pub const DIED : u8 = 101
+
+-- The whole request, redirects included, may take this long.
+pub const TIMEOUT_SECS : u64 = 30
+
+pub const CONNECT_SECS : u64 = 10
+
+pub const MAX_REDIRECTS : u32 = 5
+
+-- A body larger than this is refused, not cut.
+pub const MAX_BODY_BYTES : u64 = 10 * 1024 * 1024
+
+pub const USER_AGENT : &str = "vweb/0.1 (+https://github.com/Industrial/id_vweb)"
 
 -- Written whole; a closed pipe is not worth a panic.
 data StdoutPrinter = StdoutPrinter
@@ -48,31 +70,286 @@ instance Exiting LiveExit
     kept = Arc::clone $ &it.code
     sync $ move \-> kept.store code Ordering::SeqCst
 
--- The live environment, its status kept in `code`.
-pub layer : Arc AtomicU8 -> Layer AppEnv Never
-layer code = Layer::succeed $ env (Stdout {
-  inner = Arc::new StdoutPrinter,
-}) (Stderr {
-  inner = Arc::new StderrPrinter,
-}) (Exit {
-  inner = Arc::new (LiveExit {
-    code,
-  }),
-})
+-- A line of `reader`, or None at its end (or a read error).
+line_of : given <B: BufRead> B -> Option String
+line_of reader =
+  mut reader = reader
+  mut line   = String::new ()
+  | reader.read_line (&mut line) is Ok n && n > 0 = Some line
+  | _                                              = None
+
+data StdinLines = StdinLines
+
+instance Lines StdinLines
+  next : &Self -> Effect (Option String) Never
+  next it = sync $ move \-> line_of (std::io::stdin ().lock ())
+
+-- HTTP over ureq. Any status is a response (the cache decides what it means).
+data LiveWeb
+  agent ureq::Agent
+
+pub web_agent : ureq::Agent
+web_agent =
+  config = (((((((ureq::Agent::config_builder ()).timeout_global (Some (Duration::from_secs TIMEOUT_SECS))).timeout_connect (Some (Duration::from_secs CONNECT_SECS))).max_redirects MAX_REDIRECTS).http_status_as_error false).user_agent USER_AGENT).build ())
+  ureq::Agent::new_with_config config
+
+header_of : &ureq::http::Response ureq::Body -> &str -> Option String
+header_of resp name = (((resp.headers ()).get name).and_then (\v -> v.to_str ().ok ())).map (\s -> s.to_string ())
+
+pub got : &ureq::Agent -> &Request -> &str -> Result Response String
+got agent req accept =
+  mut call = (agent.get (&req.url)).header "Accept" accept
+  | &req.etag is Some e = call := call.header "If-None-Match" e
+
+  | &req.modified is Some m = call := call.header "If-Modified-Since" m
+
+  mut resp = ((call.call ()).map_err (\e -> e.to_string ()))?
+  status   = resp.status ().as_u16 ()
+  landed   = resp.get_uri ().to_string ()
+  etag     = header_of (&resp) "etag"
+  modified = header_of (&resp) "last-modified"
+  kind     = (header_of (&resp) "content-type").unwrap_or_default ()
+  bytes    = ((((resp.body_mut ()).with_config ()).limit MAX_BODY_BYTES).read_to_vec ()).map_err (\e -> e.to_string ())
+  Ok (Response {
+    status,
+    url = landed,
+    etag,
+    modified,
+    content_type = kind,
+    body = (String::from_utf8_lossy (&bytes?)).into_owned (),
+  })
+
+instance Web LiveWeb
+  get : &Self -> Request -> String -> Effect (Result Response String) Never
+  get it req accept =
+    web = it.agent.clone ()
+    sync $ move \-> got (&web) (&req) (&accept)
+
+-- The cache directory: entries as `<key>.json`, spills under `spill/`. It may
+-- hold anything a page said, so it is private: 0700, its files 0600.
+data CacheDir
+  dir PathBuf
+
+-- $XDG_CACHE_HOME/vweb, else ~/.cache/vweb, else one under the temporary directory.
+pub cache_dir : Option String -> Option String -> PathBuf
+cache_dir cache home =
+  | cache.filter (\c -> c.starts_with '/') is Some c = (Path::new (&c)).join "vweb"
+  | home.filter (\h -> h.starts_with '/') is Some h  = (Path::new (&h)).join ".cache/vweb"
+  | _                                                = (std::env::temp_dir ()).join "vweb"
+
+private_dir : &Path -> std::io::Result ()
+private_dir dir =
+  mut builder = DirBuilder::new ()
+  builder.recursive true
+  builder.mode 0o700
+  (builder.create dir)?
+  std::fs::set_permissions dir (Permissions::from_mode 0o700)
+
+-- Written to a private temporary file, then renamed over `path`: a reader
+-- never sees half a file.
+pub write_private : &Path -> &str -> std::io::Result ()
+write_private path text =
+  dir = (path.parent ()).unwrap_or (Path::new "/")
+  (private_dir dir)?
+  tmp = path.with_extension "tmp-{std::process::id ()}"
+  mut options = OpenOptions::new ()
+  options.write true
+  options.create true
+  options.truncate true
+  options.mode 0o600
+  mut file = (options.open (&tmp))?
+  (file.write_all (text.as_bytes ()))?
+  std::fs::rename (&tmp) path
+
+instance Disk CacheDir
+  load : &Self -> String -> Effect (Option String) Never
+  load it name =
+    path = it.dir.join "{name}.json"
+    sync $ move \-> (std::fs::read_to_string (&path)).ok ()
+
+  save : &Self -> String -> String -> Effect () Never
+  save it name text =
+    path = it.dir.join "{name}.json"
+    sync $ move \->
+      -- A cache that cannot be written is only slower.
+      (write_private (&path) (&text)).ok ()
+      ()
+
+  spill : &Self -> String -> String -> Effect (Result String String) Never
+  spill it name text =
+    path = (it.dir.join "spill").join name
+    sync $ move \-> ((write_private (&path) (&text)).map (\_ -> path.to_string_lossy ().into_owned ())).map_err (\e -> e.to_string ())
+
+data SystemClock = SystemClock
+
+instance Clock SystemClock
+  now : &Self -> Effect u64 Never
+  now it = sync $ move \-> (((SystemTime::now ()).duration_since UNIX_EPOCH).unwrap_or_default ()).as_secs ()
+
+-- The live environment, its status kept in `code`, its cache in `dir`.
+pub layer : Arc AtomicU8 -> PathBuf -> Layer AppEnv Never
+layer code dir = Layer::succeed $ env $ World {
+  out = Stdout {
+    inner = Arc::new StdoutPrinter,
+  },
+  err = Stderr {
+    inner = Arc::new StderrPrinter,
+  },
+  exit = Exit {
+    inner = Arc::new (LiveExit {
+      code,
+    }),
+  },
+  input = Input {
+    inner = Arc::new StdinLines,
+  },
+  http = Http {
+    inner = Arc::new (LiveWeb {
+      agent = web_agent,
+    }),
+  },
+  store = Store {
+    inner = Arc::new (CacheDir {
+      dir,
+    }),
+  },
+  time = Time {
+    inner = Arc::new SystemClock,
+  },
+}
+
+env_of : &str -> Option String
+env_of key = (std::env::var key).ok ().filter (\v -> !(v.is_empty ()))
 
 -- The program, on the live environment, with this process's arguments.
 pub start : ExitCode
 start =
-  code = Arc::new $ AtomicU8::new DIED
-  args = ((std::env::args_os ()).skip 1).map (\a -> a.to_string_lossy ().into_owned ())
-  _ran = ((program (args.collect ())).provide_layer (layer (Arc::clone $ &code))).block_on ()
+  code     = Arc::new $ AtomicU8::new DIED
+  args     = ((std::env::args_os ()).skip 1).map (\a -> a.to_string_lossy ().into_owned ())
+  settings = Settings {
+    searxng = (env_of "VWEB_SEARXNG").unwrap_or (SEARXNG.to_string ()),
+  }
+  dir      = cache_dir (env_of "XDG_CACHE_HOME") (env_of "HOME")
+  _ran     = ((program settings (args.collect ())).provide_layer (layer (Arc::clone $ &code) dir)).block_on ()
   ExitCode::from $ code.load Ordering::SeqCst
 
-test "the live capabilities print and keep the status"
+-- A loopback server for the tests: answers each connection with the next
+-- reply, then closes it, and keeps the requests it read.
+@cfg test
+import std::sync::Mutex
+
+@cfg test
+import std::io::Read
+
+@cfg test
+served : Vec String -> (String, Arc (Mutex (Vec String)))
+served replies =
+  listener = (std::net::TcpListener::bind "127.0.0.1:0").expect "a loopback port"
+  port     = ((listener.local_addr ()).expect "its address").port ()
+  heard    = Arc::new $ Mutex::new $ Vec::new ()
+  kept     = Arc::clone $ &heard
+  std::thread::spawn (move \-> answer_all listener replies kept)
+  ("http://127.0.0.1:{port}", heard)
+
+@cfg test
+answer_all : std::net::TcpListener -> Vec String -> Arc (Mutex (Vec String)) -> ()
+answer_all listener replies heard =
+  mut it = replies.into_iter ()
+  loop
+    Some reply = it.next () else break
+    Ok (stream, _) = listener.accept () else break
+    mut stream = stream
+    mut buf    = [0u8; 8192]
+    n          = (stream.read (&mut buf)).unwrap_or 0
+    (heard.lock ().expect "the requests").push ((String::from_utf8_lossy (&buf[0..n])).into_owned ())
+    (stream.write_all (reply.as_bytes ())).ok ()
+  ()
+
+@cfg test
+reply : &str -> &str -> String
+reply head body = "HTTP/1.1 {head}\r\nContent-Length: {body.len ()}\r\nConnection: close\r\n\r\n{body}"
+
+test "HTTP: the response's status, headers and body; a conditional request; a redirect followed"
+  (base, heard) = served ([
+    reply "200 OK\r\nContent-Type: text/html\r\nETag: \"v1\"\r\nLast-Modified: Tue, 29 Dec 2026 10:00:00 GMT" "<p>hi</p>",
+    reply "304 Not Modified\r\nETag: \"v1\"" "",
+    reply "301 Moved\r\nLocation: /there" "",
+    reply "200 OK\r\nContent-Type: text/plain" "moved",
+  ].to_vec ())
+  web   = web_agent
+  first = (got (&web) (&Request {
+    url = "{base}/page",
+    etag = None,
+    modified = None,
+  }) "text/html").expect "a response"
+  assert_eq! \-> first.status \-> 200
+  assert_eq! \-> first.body \-> "<p>hi</p>"
+  assert_eq! \-> first.etag \-> Some ("\"v1\"".to_string ())
+  assert_eq! \-> first.content_type \-> "text/html"
+  again = (got (&web) (&Request {
+    url = "{base}/page",
+    etag = first.etag.clone (),
+    modified = first.modified.clone (),
+  }) "text/html").expect "a response"
+  assert_eq! \-> again.status \-> 304
+  moved = (got (&web) (&Request {
+    url = "{base}/here",
+    etag = None,
+    modified = None,
+  }) "*/*").expect "a response"
+  assert_eq! \-> moved.body \-> "moved"
+  there = "{base}/there"
+  assert_eq! \-> moved.url \-> there
+  requests = (heard.lock ().expect "the requests").clone ()
+  assert! \-> requests[1].to_lowercase ().contains "if-none-match: \"v1\"" \-> "{requests[1]}"
+  assert! \-> requests[1].to_lowercase ().contains "if-modified-since: tue, 29 dec 2026" \-> "{requests[1]}"
+
+test "HTTP: nothing listening is an error, not a panic"
+  closed = ((std::net::TcpListener::bind "127.0.0.1:0").expect "a port").local_addr ().expect "addr"
+  port   = closed.port ()
+  got_ = got (&web_agent) (&Request {
+    url = "http://127.0.0.1:{port}/",
+    etag = None,
+    modified = None,
+  }) "*/*"
+  assert! \-> got_.is_err ()
+
+test "the cache directory: entries and spills, private, read back"
+  dir = (std::env::temp_dir ()).join "vweb-live-{std::process::id ()}"
+  (std::fs::remove_dir_all (&dir)).ok ()
+  disk = CacheDir {
+    dir = dir.clone (),
+  }
+  assert_eq! \-> (disk.load ("k".to_string ())).block_on ().into_result ().ok () \-> Some None
+  (disk.save ("k".to_string ()) ("{{}}".to_string ())).block_on ()
+  assert_eq! \-> (disk.load ("k".to_string ())).block_on ().into_result ().ok () \-> Some (Some ("{{}}".to_string ()))
+  path = ((disk.spill ("p.md".to_string ()) ("all".to_string ())).block_on ().into_result ()).expect "ran"
+  assert_eq! \-> path \-> Ok ((dir.join "spill/p.md").to_string_lossy ().into_owned ())
+  mode = \p : &Path -> ((std::fs::metadata p).expect "metadata").permissions ().mode () & 0o777
+  assert_eq! \-> mode (&dir) \-> 0o700
+  assert_eq! \-> mode (&dir.join "k.json") \-> 0o600
+  blocked = CacheDir {
+    dir = dir.join "k.json",
+  }
+  spilt = ((blocked.spill ("x".to_string ()) ("y".to_string ())).block_on ().into_result ()).expect "ran"
+  assert! \-> spilt.is_err ()
+  (std::fs::remove_dir_all (&dir)).ok ()
+
+test "where the cache lives"
+  s = \x : &str -> Some (x.to_string ())
+  assert_eq! \-> cache_dir (s "/c") (s "/h") \-> PathBuf::from "/c/vweb"
+  assert_eq! \-> cache_dir (s "rel") (s "/h") \-> PathBuf::from "/h/.cache/vweb"
+  assert_eq! \-> cache_dir None None \-> (std::env::temp_dir ()).join "vweb"
+
+test "the other live capabilities print, read lines, tell the time and keep the status"
   out = (StdoutPrinter.print (String::new ())).block_on ()
   assert! \-> matches!(out, id_effect::Exit::Success(()))
   err = (StderrPrinter.print (String::new ())).block_on ()
   assert! \-> matches!(err, id_effect::Exit::Success(()))
+  assert_eq! \-> line_of (std::io::Cursor::new "a\nb") \-> Some ("a\n".to_string ())
+  assert_eq! \-> line_of (std::io::Cursor::new "") \-> None
+  t = (SystemClock.now ()).block_on ().into_result ().ok ()
+  assert! \-> t.is_some_and (\s -> s > 1700000000)
   code = Arc::new $ AtomicU8::new DIED
   kept = LiveExit {
     code = Arc::clone $ &code,
@@ -80,3 +357,16 @@ test "the live capabilities print and keep the status"
   set = (kept.exit 3).block_on ()
   assert! \-> matches!(set, id_effect::Exit::Success(()))
   assert_eq! \-> code.load Ordering::SeqCst \-> 3
+
+test "the live Web capability answers through ureq"
+  closed = ((std::net::TcpListener::bind "127.0.0.1:0").expect "a port").local_addr ().expect "addr"
+  port   = closed.port ()
+  web    = LiveWeb {
+    agent = web_agent,
+  }
+  got_ = ((web.get (Request {
+    url = "http://127.0.0.1:{port}/",
+    etag = None,
+    modified = None,
+  }) ("*/*".to_string ())).block_on ().into_result ()).expect "ran"
+  assert! \-> got_.is_err ()

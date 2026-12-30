@@ -1,0 +1,209 @@
+-- In-memory capabilities, for the tests: printers and an exit status that
+-- record what they were given, scripted stdin lines, a web of canned
+-- responses (answering a matching ETag with 304, as a server would), a cache
+-- directory in a map, and a clock that is set by hand.
+
+import std::collections::{HashMap, VecDeque}
+import std::sync::atomic::{AtomicU64, Ordering}
+import std::sync::{Arc, Mutex, PoisonError}
+
+import id_effect::{Effect, Layer, Never, run_test, sync}
+
+import crate::cache::{Request, Response}
+import crate::ports::{AppEnv, Clock, Disk, Exit, Exiting, Http, Input, Lines, Printer, Stderr, Stdout, Store, Time, Web, World, env}
+
+@derive Clone
+pub data Recorder
+  pub text (Arc (Mutex String))
+
+instance Printer Recorder
+  print : &Self -> String -> Effect () Never
+  print it text =
+    kept = Arc::clone $ &it.text
+    sync $ move \-> (kept.lock ().unwrap_or_else PoisonError::into_inner).push_str (&text)
+
+@derive Clone
+pub data StatusRecorder
+  pub code (Arc (Mutex (Option u8)))
+
+instance Exiting StatusRecorder
+  exit : &Self -> u8 -> Effect () Never
+  exit it code =
+    kept = Arc::clone $ &it.code
+    sync $ move \-> stored (&kept) code
+
+stored : &Mutex (Option u8) -> u8 -> ()
+stored cell code =
+  mut held = cell.lock ().unwrap_or_else PoisonError::into_inner
+  *held := Some code
+  ()
+
+@derive Clone
+pub data Script
+  pub lines (Arc (Mutex (VecDeque String)))
+
+instance Lines Script
+  next : &Self -> Effect (Option String) Never
+  next it =
+    kept = Arc::clone $ &it.lines
+    sync $ move \-> (kept.lock ().unwrap_or_else PoisonError::into_inner).pop_front ()
+
+@derive Clone
+pub data Canned
+  pub pages (Arc (HashMap String (Result Response String)))
+  -- Every request, with the Accept header it was sent with.
+  pub asked (Arc (Mutex (Vec (Request, String))))
+
+-- A canned response, or 304 when the request's ETag is the response's.
+pub answered : &HashMap String (Result Response String) -> &Request -> Result Response String
+answered pages req =
+  got = (pages.get (&req.url)).cloned ().unwrap_or (Err "no route to {req.url}")
+  | got is Ok r && req.etag.is_some () && req.etag == r.etag = Ok (Response {
+    status = 304,
+    body = String::new (),
+    ...r
+  })
+  | _                                                         = got
+
+instance Web Canned
+  get : &Self -> Request -> String -> Effect (Result Response String) Never
+  get it req accept =
+    pages = Arc::clone $ &it.pages
+    asked = Arc::clone $ &it.asked
+    sync $ move \->
+      (asked.lock ().unwrap_or_else PoisonError::into_inner).push ((req.clone (), accept))
+      answered (&pages) (&req)
+
+@derive Clone
+pub data Shelf
+  pub files  (Arc (Mutex (HashMap String String)))
+  -- A spill that fails, as a full disk would.
+  pub broken bool
+
+instance Disk Shelf
+  load : &Self -> String -> Effect (Option String) Never
+  load it name =
+    files = Arc::clone $ &it.files
+    sync $ move \-> ((files.lock ().unwrap_or_else PoisonError::into_inner).get (&name)).cloned ()
+
+  save : &Self -> String -> String -> Effect () Never
+  save it name text =
+    files = Arc::clone $ &it.files
+    sync $ move \->
+      (files.lock ().unwrap_or_else PoisonError::into_inner).insert name text
+      ()
+
+  spill : &Self -> String -> String -> Effect (Result String String) Never
+  spill it name text =
+    files  = Arc::clone $ &it.files
+    broken = it.broken
+    sync $ move \->
+      | broken = Err $ "disk full".to_string ()
+      | _      =
+        path = "/spill/{name}"
+        (files.lock ().unwrap_or_else PoisonError::into_inner).insert (path.clone ()) text
+        Ok path
+
+@derive Clone
+pub data Dial
+  pub at (Arc AtomicU64)
+
+instance Clock Dial
+  now : &Self -> Effect u64 Never
+  now it =
+    at = Arc::clone $ &it.at
+    sync $ move \-> at.load Ordering::SeqCst
+
+-- The handles a test reads back, and turns the world's knobs with.
+@derive Clone
+pub data Mem
+  pub out   Recorder
+  pub err   Recorder
+  pub code  StatusRecorder
+  pub lines Script
+  pub web   Canned
+  pub shelf Shelf
+  pub clock Dial
+
+pub mem : Vec (String, Result Response String) -> Vec String -> Mem
+mem pages lines = Mem {
+  out = Recorder {
+    text = Arc::new $ Mutex::new $ String::new (),
+  },
+  err = Recorder {
+    text = Arc::new $ Mutex::new $ String::new (),
+  },
+  code = StatusRecorder {
+    code = Arc::new $ Mutex::new None,
+  },
+  lines = Script {
+    lines = Arc::new $ Mutex::new $ lines.into_iter ().collect (),
+  },
+  web = Canned {
+    pages = Arc::new $ pages.into_iter ().collect (),
+    asked = Arc::new $ Mutex::new $ Vec::new (),
+  },
+  shelf = Shelf {
+    files = Arc::new $ Mutex::new $ HashMap::new (),
+    broken = false,
+  },
+  clock = Dial {
+    at = Arc::new $ AtomicU64::new 1000000,
+  },
+}
+
+pub world : &Mem -> World
+world m = World {
+  out = Stdout {
+    inner = Arc::new (m.out.clone ()),
+  },
+  err = Stderr {
+    inner = Arc::new (m.err.clone ()),
+  },
+  exit = Exit {
+    inner = Arc::new (m.code.clone ()),
+  },
+  input = Input {
+    inner = Arc::new (m.lines.clone ()),
+  },
+  http = Http {
+    inner = Arc::new (m.web.clone ()),
+  },
+  store = Store {
+    inner = Arc::new (m.shelf.clone ()),
+  },
+  time = Time {
+    inner = Arc::new (m.clock.clone ()),
+  },
+}
+
+-- An effect's value, run on the in-memory world.
+pub ran : given <A: Send + 'static> &Mem -> Effect A Never AppEnv -> A
+ran m eff = ((run_test $ eff.provide_layer $ Layer::succeed $ env $ world m).into_result ()).unwrap_or_else (\_ -> panic! \-> "an effect over Never failed")
+
+-- What the printers and the exit status hold.
+pub printed : &Mem -> (String, String, Option u8)
+printed m = (
+  (m.out.text.lock ().unwrap_or_else PoisonError::into_inner).clone (),
+  (m.err.text.lock ().unwrap_or_else PoisonError::into_inner).clone (),
+  *(m.code.code.lock ().unwrap_or_else PoisonError::into_inner),
+)
+
+-- The requests made so far.
+pub asked : &Mem -> Vec (Request, String)
+asked m = (m.web.asked.lock ().unwrap_or_else PoisonError::into_inner).clone ()
+
+-- A file in the cache directory.
+pub file : &Mem -> &str -> Option String
+file m name = ((m.shelf.files.lock ().unwrap_or_else PoisonError::into_inner).get name).cloned ()
+
+-- A 200 response.
+pub ok_at : &str -> &str -> &str -> Option (&str) -> Response
+ok_at url content_type body etag = Response {
+  status = 200,
+  url = url.to_string (),
+  etag = etag.map (\e -> e.to_string ()),
+  modified = None,
+  content_type = content_type.to_string (),
+  body = body.to_string (),
+}

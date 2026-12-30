@@ -1,0 +1,131 @@
+-- Search: the SearXNG request and its answer, read without touching anything
+-- (pure). Hits are deduplicated by page (`same_page`) and printed one block
+-- each: number and title, URL, a one-line snippet.
+
+import std::collections::HashSet
+
+import serde_json::Value
+
+-- The SearXNG instance, unless VWEB_SEARXNG names another.
+pub const SEARXNG : &str = "http://localhost:4001"
+
+-- A title or snippet longer than this is cut at a word.
+pub const SNIPPET_CHARS : usize = 160
+
+@derive Debug Clone PartialEq Eq
+pub data Hit
+  pub title   String
+  pub url     String
+  pub snippet String
+
+unreserved : u8 -> bool
+unreserved b = b.is_ascii_alphanumeric () || b == b'-' || b == b'_' || b == b'.' || b == b'~'
+
+-- Percent-encoding for a query component: unreserved bytes stay, the rest are %XX.
+pub encoded : &str -> String
+encoded text =
+  mut out = String::new ()
+  mut it  = text.bytes ()
+  loop
+    Some b = it.next () else break
+    | unreserved b = out.push (char::from b)
+    | _            = out.push_str (&format! \-> "%{b:02X}")
+  out
+
+-- The JSON API's URL for `query`.
+pub search_url : &str -> &str -> String
+search_url base query = "{base.trim_end_matches '/'}/search?q={encoded query}&format=json"
+
+-- The same page under its usual spellings: scheme, `www.`, fragment and
+-- trailing slash dropped, case folded.
+pub same_page : &str -> String
+same_page url =
+  rest = (url.split_once "://").map_or url (\p -> p.1)
+  bare = (rest.strip_prefix "www.").unwrap_or rest
+  page = ((bare.split '#').next ()).unwrap_or bare
+  (page.trim_end_matches '/').to_lowercase ()
+
+-- Whitespace collapsed, and cut at a word past `max` characters.
+pub one_line : &str -> usize -> String
+one_line text max =
+  mut out = String::new ()
+  mut cut = false
+  mut it  = text.split_whitespace ()
+  loop
+    Some w = it.next () else break
+    | out.chars ().count () + w.chars ().count () + 1 > max =
+      cut := true
+      break
+
+    | !(out.is_empty ()) = out.push ' '
+
+    out.push_str w
+  | cut = out.push '…'
+
+  out
+
+text_of : &Value -> &str -> String
+text_of v key = (((v.get key).and_then (\t -> t.as_str ())).unwrap_or "").to_string ()
+
+hit_of : &Value -> Hit
+hit_of v = Hit {
+  title = one_line (&text_of v "title") SNIPPET_CHARS,
+  url = text_of v "url",
+  snippet = one_line (&text_of v "content") SNIPPET_CHARS,
+}
+
+-- SearXNG's JSON answer to at most `limit` hits, the first of each page kept.
+pub hits : &str -> usize -> Result (Vec Hit) String
+hits body limit =
+  v = ((serde_json::from_str body : Result Value serde_json::Error).map_err (\e -> "not SearXNG JSON: {e}"))?
+  empty    = Vec::new ()
+  results  = ((v.get "results").and_then (\r -> r.as_array ())).unwrap_or (&empty)
+  mut seen = HashSet::new ()
+  mut out  = Vec::new ()
+  mut it   = results.iter ()
+  loop
+    Some r = it.next () else break
+    h = hit_of r
+    | !(h.url.is_empty ()) && out.len () < limit && seen.insert (same_page (&h.url)) = out.push h
+  Ok out
+
+-- One block per hit: the number and title, the URL, the snippet if there is one.
+pub rendered : &str -> &[Hit] -> String
+rendered query found =
+  mut out = String::new ()
+  mut n   = 0
+  mut it  = found.iter ()
+  loop
+    Some h = it.next () else break
+    n += 1
+    out.push_str (&"{n}. {h.title}\n   {h.url}\n")
+    | !(h.snippet.is_empty ()) = out.push_str (&"   {h.snippet}\n")
+  | n == 0 = "no results for {query}\n"
+  | _      = out
+
+@cfg test
+const ANSWER : &str = r#"{"query":"q","results":[{"url":"https://www.example.org/a/","title":"A  page","content":"first\n  snippet"},{"url":"http://example.org/a#top","title":"A again","content":"dup"},{"url":"","title":"no url"},{"url":"https://b.example/x","title":"B"}],"answers":[]}"#
+
+test "the request: a JSON search, the query percent-encoded"
+  assert_eq! \-> search_url "http://localhost:4001/" "rust & tokio" \-> "http://localhost:4001/search?q=rust%20%26%20tokio&format=json"
+  assert_eq! \-> encoded "a-b_c.d~é" \-> "a-b_c.d~%C3%A9"
+
+test "hits: one per page, none without a URL, at most the limit"
+  found = (hits ANSWER 10).expect "hits"
+  assert_eq! \-> found.len () \-> 2
+  assert_eq! \-> found[0].title \-> "A page"
+  assert_eq! \-> found[0].snippet \-> "first snippet"
+  assert_eq! \-> found[1].url \-> "https://b.example/x"
+  assert_eq! \-> ((hits ANSWER 1).expect "hits").len () \-> 1
+  assert! \-> (hits "<html>" 3).is_err ()
+  assert_eq! \-> (hits "{{}}" 3) \-> Ok (Vec::new ())
+
+test "rendered: numbered blocks, or a line saying there is nothing"
+  found = (hits ANSWER 10).expect "hits"
+  assert_eq! \-> rendered "q" (&found) \-> "1. A page\n   https://www.example.org/a/\n   first snippet\n2. B\n   https://b.example/x\n"
+  assert_eq! \-> rendered "q" (&[]) \-> "no results for q\n"
+
+test "one_line cuts at a word"
+  assert_eq! \-> one_line "one two three" 9 \-> "one two…"
+  assert_eq! \-> one_line "  one\ttwo " 20 \-> "one two"
+  assert_eq! \-> same_page "HTTPS://www.X.org/p/#h" \-> "x.org/p"

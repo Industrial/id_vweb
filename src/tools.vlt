@@ -1,0 +1,333 @@
+-- The two tools, `search` and `fetch`, over the capabilities in `ports.vlt`.
+-- What they decide is pure (search.vlt, cache.vlt, extract.vlt, redact.vlt,
+-- budget.vlt, and `composed` / `finished` here); the effects only ask the web,
+-- the cache directory and the clock.
+--
+-- Everything a tool returns has been through `redacted` first.
+
+import id_effect::{Effect, Need, Never, need, succeed}
+
+import crate::budget::{head, tokens}
+import crate::cache::{Entry, Plan, Request, Response, from_json, key, plan, settle, to_json}
+import crate::cli::{Fetching, Searching}
+import crate::extract::{Page, page}
+import crate::ports::{AppEnv, Http, Store, Time}
+import crate::redact::{redacted, unescaped}
+import crate::search::{hits, rendered, search_url}
+
+-- What a page is asked for as.
+pub const ACCEPT_PAGE : &str = "text/html,application/xhtml+xml,text/markdown;q=0.9,text/plain;q=0.8,*/*;q=0.5"
+
+@derive Debug Clone PartialEq Eq
+pub data Settings
+  -- SearXNG's base URL.
+  pub searxng String
+
+@derive Debug Clone PartialEq Eq
+pub data Tool
+  = Search Searching
+  | Fetch Fetching
+
+-- A tool's text, and whether it is an error.
+@derive Debug Clone PartialEq Eq
+pub data Answer
+  pub text  String
+  pub error bool
+
+pub done : String -> Answer
+done text = Answer {
+  text,
+  error = false,
+}
+
+pub failed : String -> Answer
+failed text =
+  (clean, _) = redacted (&text)
+  Answer {
+    text = clean,
+    error = true,
+  }
+
+-- The capabilities, one effect each.
+
+http_get : Request -> &str -> Effect (Result Response String) Never AppEnv
+http_get req accept =
+  accept = accept.to_string ()
+  web : Need Http = need ()
+  web.flat_map (move \w -> (w.inner.get req accept).any_env ())
+
+load : String -> Effect (Option String) Never AppEnv
+load name =
+  store : Need Store = need ()
+  store.flat_map (move \s -> (s.inner.load name).any_env ())
+
+save : String -> String -> Effect () Never AppEnv
+save name text =
+  store : Need Store = need ()
+  store.flat_map (move \s -> (s.inner.save name text).any_env ())
+
+spill : String -> String -> Effect (Result String String) Never AppEnv
+spill name text =
+  store : Need Store = need ()
+  store.flat_map (move \s -> (s.inner.spill name text).any_env ())
+
+now : Effect u64 Never AppEnv
+now =
+  time : Need Time = need ()
+  time.flat_map (move \t -> t.inner.now ().any_env ())
+
+pub run : Settings -> Tool -> Effect Answer Never AppEnv
+run settings tool =
+  | tool is Tool::Search s = search settings s
+  | tool is Tool::Fetch f  = fetch f
+
+-- search
+
+pub search : Settings -> Searching -> Effect Answer Never AppEnv
+search settings s =
+  url = search_url (&settings.searxng) (&s.query)
+  req = Request {
+    url = url.clone (),
+    etag = None,
+    modified = None,
+  }
+  (http_get req "application/json").map (move \got -> searched (&url) (&s) got)
+
+pub searched : &str -> &Searching -> Result Response String -> Answer
+searched url s got =
+  | got is Err why          = failed "SearXNG at {url}: {why}"
+  | got is Ok r             =
+    | r.status != 200 = failed "SearXNG at {url}: HTTP {r.status}"
+    | _               =
+      | hits (&r.body) s.limit is Ok found = done (redacted (&rendered (&s.query) (&found))).0
+      | hits (&r.body) s.limit is Err why  = failed "SearXNG at {url}: {why}"
+
+-- fetch
+
+-- Only the web: http and https.
+pub web_url : &str -> Result String String
+web_url url =
+  lower = url.to_lowercase ()
+  | lower.starts_with "https://" || lower.starts_with "http://" = Ok $ url.trim ().to_string ()
+  | _                                                           = Err "not an http(s) URL: {url}"
+
+pub fetch : Fetching -> Effect Answer Never AppEnv
+fetch f =
+  | web_url (&f.url) is Err why = succeed $ failed why
+  | web_url (&f.url) is Ok url  =
+    asked = Fetching {
+      url,
+      ...f
+    }
+    name  = key (&asked.url)
+    (load (name.clone ())).flat_map (move \text -> now.flat_map (move \t -> planned asked name (text.and_then (\s -> from_json (&s))) t))
+
+planned : Fetching -> String -> Option Entry -> u64 -> Effect Answer Never AppEnv
+planned f name stored t =
+  decided = plan (&f.url) (stored.clone ()) t
+  | decided is Plan::Fresh e = shown f e None
+  | decided is Plan::Get req = (http_get req ACCEPT_PAGE).flat_map (move \got -> settled f name stored got t)
+
+settled : Fetching -> String -> Option Entry -> Result Response String -> u64 -> Effect Answer Never AppEnv
+settled f name stored got t =
+  | settle stored got t is Err why = succeed $ failed "{f.url}: {why}"
+  | settle stored got t is Ok s    =
+    entry = s.entry.clone ()
+    note  = s.note.clone ()
+    | s.save = (save name (to_json (&s.entry))).flat_map (move \_ -> shown f entry note)
+    | _      = shown f entry note
+
+-- The page as an agent reads it: the title as a heading (unless the Markdown
+-- starts with one), where it came from when a redirect moved it, the Markdown.
+pub composed : &Page -> &str -> &str -> String
+composed p asked landed =
+  mut out = String::new ()
+  | !(p.title.is_empty ()) && !(p.markdown.trim_start ().starts_with "# ") = out.push_str (&"# {p.title}\n")
+
+  | landed != asked = out.push_str (&"Source: {landed}\n")
+
+  | !(out.is_empty ()) = out.push '\n'
+
+  out.push_str (&p.markdown)
+  out
+
+-- The text with its notes under it, on one line.
+pub finished : &str -> &[String] -> String
+finished text notes =
+  body = text.trim_end ()
+  | notes.is_empty () = "{body}\n"
+  | _                 = "{body}\n\n[vweb: {notes.join "; "}]\n"
+
+-- What is said about the part that did not fit.
+pub cut_note : usize -> usize -> Result String String -> String
+cut_note kept total saved =
+  | saved is Ok path  = "{kept} of {total} tokens shown; all of it: {path}"
+  | saved is Err why  = "{kept} of {total} tokens shown; the rest could not be saved: {why}"
+
+shown : Fetching -> Entry -> Option String -> Effect Answer Never AppEnv
+shown f e note =
+  -- The body first (Markdown escapes would hide a token from the rules), then
+  -- the page, for what extraction put together.
+  (body, in_body) = redacted (&e.body)
+  read            = page (&e.content_type) (&body) (&e.url) (f.selector.as_deref ())
+  | read is Err why = succeed $ failed "{e.url}: {why}"
+  | read is Ok p    =
+    (text, in_page) = redacted (&unescaped (&composed (&p) (&f.url) (&e.url)))
+    secrets   = in_body + in_page
+    total     = tokens (&text)
+    mut notes = note.into_iter ().collect () : Vec String
+    | p.markdown.trim ().is_empty () = notes.push $ "no readable text: the page may be built by JavaScript".to_string ()
+
+    | secrets > 0 = notes.push "{secrets} secret(s) redacted"
+
+    | total <= f.max_tokens = succeed $ done $ finished (&text) (&notes)
+    | _                     =
+      part = (head (&text) f.max_tokens).to_string ()
+      kept = tokens (&part)
+      file = "{key (&"{f.url} {f.selector.clone ().unwrap_or_default ()}")}.md"
+      (spill file text).map (move \saved ->
+        mut all = notes
+        all.push (cut_note kept total saved)
+        done $ finished (&part) (&all))
+
+@cfg test
+import crate::memory::{Mem, asked, file, mem, ok_at, ran}
+
+@cfg test
+import std::sync::atomic::Ordering
+
+@cfg test
+const PAGE : &str = "<html><head><title>Notes</title></head><body><main><h2>Part</h2><p>Some readable text about queues.</p></main></body></html>"
+
+@cfg test
+fetching : &str -> usize -> Fetching
+fetching url max = Fetching {
+  url = url.to_string (),
+  max_tokens = max,
+  selector = None,
+}
+
+@cfg test
+routes : Vec (String, Result Response String)
+routes = [
+  ("https://a.org/notes".to_string (), Ok (ok_at "https://a.org/notes" "text/html" PAGE (Some "\"e1\""))),
+  ("https://a.org/old".to_string (), Ok (ok_at "https://a.org/notes" "text/html" PAGE None)),
+  ("https://a.org/gone".to_string (), Ok (Response {
+    status = 404,
+    ...ok_at "https://a.org/gone" "text/html" "" None
+  })),
+  ("http://sx/search?q=q&format=json".to_string (), Ok (ok_at "http://sx" "application/json" r#"{"results":[{"url":"https://a.org/","title":"A","content":""}]}"# None)),
+  ("http://sx/search?q=broken&format=json".to_string (), Ok (ok_at "http://sx" "text/html" "<html>" None)),
+  ("http://sx/search?q=down&format=json".to_string (), Ok (Response {
+    status = 502,
+    ...ok_at "http://sx" "text/html" "" None
+  })),
+].to_vec ()
+
+@cfg test
+sx : Settings
+sx = Settings {
+  searxng = "http://sx".to_string (),
+}
+
+@cfg test
+searching : &str -> Tool
+searching q = Tool::Search (Searching {
+  query = q.to_string (),
+  limit = 5,
+})
+
+test "fetch: the page as Markdown, with its title"
+  m = mem routes (Vec::new ())
+  a = ran (&m) $ fetch $ fetching "https://a.org/notes" 1000
+  assert_eq! \-> a \-> done ("# Notes\n\n## Part\n\nSome readable text about queues.\n".to_string ())
+
+test "fetch: a redirect says where the page came from"
+  m = mem routes (Vec::new ())
+  a = ran (&m) $ fetch $ fetching "https://a.org/old" 1000
+  assert! \-> a.text.starts_with "# Notes\nSource: https://a.org/notes\n\n" \-> "{a.text}"
+
+test "fetch: a fresh copy answers alone; an older one is revalidated with its ETag"
+  m = mem routes (Vec::new ())
+  first = ran (&m) $ fetch $ fetching "https://a.org/notes" 1000
+  again = ran (&m) $ fetch $ fetching "https://a.org/notes" 1000
+  assert_eq! \-> again \-> first
+  assert_eq! \-> (asked (&m)).len () \-> 1
+  m.clock.at.fetch_add (crate::cache::FRESH_SECS + 1) Ordering::SeqCst
+  later = ran (&m) $ fetch $ fetching "https://a.org/notes" 1000
+  assert_eq! \-> later \-> first
+  requests = asked (&m)
+  assert_eq! \-> requests.len () \-> 2
+  assert_eq! \-> requests[1].0.etag \-> Some ("\"e1\"".to_string ())
+  assert_eq! \-> requests[1].1 \-> ACCEPT_PAGE
+
+test "fetch: a failed revalidation serves the stored copy, marked stale"
+  m = mem routes (Vec::new ())
+  _ = ran (&m) $ fetch $ fetching "https://a.org/notes" 1000
+  stored = (file (&m) (&key "https://a.org/notes")).expect "an entry"
+  gone   = mem (Vec::new ()) (Vec::new ())
+  (gone.shelf.files.lock ().expect "files").insert (key "https://a.org/notes") stored
+  gone.clock.at.fetch_add (crate::cache::FRESH_SECS * 2) Ordering::SeqCst
+  a = ran (&gone) $ fetch $ fetching "https://a.org/notes" 1000
+  assert! \-> a.text.ends_with "[vweb: stale copy: no route to https://a.org/notes]\n" \-> "{a.text}"
+  assert! \-> !a.error
+
+test "fetch: what fails says why"
+  m = mem routes (Vec::new ())
+  assert_eq! \-> ran (&m) (fetch (fetching "https://a.org/gone" 10)) \-> failed ("https://a.org/gone: HTTP 404".to_string ())
+  assert_eq! \-> ran (&m) (fetch (fetching "ftp://a.org/" 10)) \-> failed ("not an http(s) URL: ftp://a.org/".to_string ())
+  sel = Fetching {
+    selector = Some ("#none".to_string ()),
+    ...fetching "https://a.org/notes" 10
+  }
+  assert_eq! \-> ran (&m) (fetch sel) \-> failed ("https://a.org/notes: the selector #none matches nothing on the page".to_string ())
+
+test "fetch: past max_tokens the head is shown and the whole text spilled"
+  m = mem routes (Vec::new ())
+  a = ran (&m) $ fetch $ fetching "https://a.org/notes" 5
+  path = "/spill/{key "https://a.org/notes "}.md"
+  want = "# Notes\n\n## Part\n\n[vweb: 5 of 13 tokens shown; all of it: {path}]\n"
+  assert_eq! \-> a.text \-> want
+  assert_eq! \-> file (&m) (&path) \-> Some ("# Notes\n\n## Part\n\nSome readable text about queues.\n".to_string ())
+  full = mem routes (Vec::new ())
+  broken = Mem {
+    shelf = crate::memory::Shelf {
+      broken = true,
+      ...full.shelf.clone ()
+    },
+    ...full
+  }
+  b = ran (&broken) $ fetch $ fetching "https://a.org/notes" 5
+  assert! \-> b.text.ends_with "[vweb: 5 of 13 tokens shown; the rest could not be saved: disk full]\n" \-> "{b.text}"
+
+test "fetch: secrets in a page are redacted and counted"
+  token = ["gh", "p_", "aB3dE6gH9kLmN2pQ5rS8tUaB3dE6gH9kLmN2"].concat ()
+  html  = "<html><head><title>T</title></head><body><main><p>key {token} here</p></main></body></html>"
+  m = mem ([("https://s.org/".to_string (), Ok (ok_at "https://s.org/" "text/html" (&html) None))].to_vec ()) (Vec::new ())
+  a = ran (&m) $ fetch $ fetching "https://s.org/" 1000
+  assert_eq! \-> a.text \-> "# T\n\nkey [REDACTED:github-pat] here\n\n[vweb: 1 secret(s) redacted]\n"
+
+test "search: hits, and every way SearXNG can fail"
+  m = mem routes (Vec::new ())
+  assert_eq! \-> ran (&m) (run sx (searching "q")) \-> done ("1. A\n   https://a.org/\n".to_string ())
+  assert! \-> (ran (&m) (run sx (searching "broken"))).text.starts_with "SearXNG at http://sx/search?q=broken&format=json: not SearXNG JSON"
+  assert_eq! \-> ran (&m) (run sx (searching "down")) \-> failed ("SearXNG at http://sx/search?q=down&format=json: HTTP 502".to_string ())
+  assert_eq! \-> ran (&m) (run sx (searching "none")) \-> failed ("SearXNG at http://sx/search?q=none&format=json: no route to http://sx/search?q=none&format=json".to_string ())
+  assert_eq! \-> (asked (&m))[0].1 \-> "application/json"
+
+test "the answer as an agent reads it"
+  p = Page {
+    title = "T".to_string (),
+    markdown = "# Already\nx\n".to_string (),
+  }
+  assert_eq! \-> composed (&p) "u" "u" \-> "# Already\nx\n"
+  assert_eq! \-> finished "x\n\n" (&[]) \-> "x\n"
+  assert_eq! \-> finished "x" (&["a".to_string (), "b".to_string ()]) \-> "x\n\n[vweb: a; b]\n"
+  assert_eq! \-> web_url " https://a.org " \-> Err ("not an http(s) URL:  https://a.org ".to_string ())
+  assert_eq! \-> web_url "HTTPS://a.org" \-> Ok ("HTTPS://a.org".to_string ())
+
+test "fetch: a page with no readable text says so"
+  html = "<html><head><title>App</title></head><body><div id=root></div><script>boot()</script></body></html>"
+  m = mem ([("https://app.org/".to_string (), Ok (ok_at "https://app.org/" "text/html" html None))].to_vec ()) (Vec::new ())
+  a = ran (&m) $ fetch $ fetching "https://app.org/" 1000
+  assert_eq! \-> a.text \-> "# App\n\n[vweb: no readable text: the page may be built by JavaScript]\n"

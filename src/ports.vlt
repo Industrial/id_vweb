@@ -1,11 +1,13 @@
--- The capabilities: every way the program touches the world, as a trait whose
--- methods return an Effect, behind a newtype that is the capability's identity
--- in the environment. `live.vlt` holds the real ones; `app.vlt`'s tests
--- provide in-memory ones through the same traits.
+-- The capabilities: every way vweb touches the world, as a trait whose methods
+-- return an Effect, behind a newtype that is the capability's identity in the
+-- environment. `live.vlt` holds the real ones; the tests provide in-memory ones
+-- through the same traits (`memory.vlt`).
 
 import std::sync::Arc
 
 import id_effect::{Effect, HCons, HNil, Never, caps}
+
+import crate::cache::{Request, Response}
 
 -- Where text goes.
 pub class Printer
@@ -14,6 +16,25 @@ pub class Printer
 -- The status the program exits with.
 pub class Exiting
   exit : &Self -> u8 -> Effect () Never
+
+-- The MCP client's messages: one line each, None once stdin has ended.
+pub class Lines
+  next : &Self -> Effect (Option String) Never
+
+-- HTTP GET: the response (any status), or why there is none.
+pub class Web
+  get : &Self -> Request -> String -> Effect (Result Response String) Never
+
+-- The cache directory: a stored entry by key, and the spill files.
+pub class Disk
+  load  : &Self -> String -> Effect (Option String) Never
+  save  : &Self -> String -> String -> Effect () Never
+  -- The text written to a file named `name`; its path, or why not.
+  spill : &Self -> String -> String -> Effect (Result String String) Never
+
+-- Seconds since the epoch.
+pub class Clock
+  now : &Self -> Effect u64 Never
 
 @derive Clone
 pub newtype Stdout = Stdout
@@ -27,7 +48,34 @@ pub newtype Stderr = Stderr
 pub newtype Exit = Exit
   pub inner (Arc (dyn Exiting + Send + Sync))
 
-pub type AppEnv = caps!(Stdout, Stderr, Exit)
+@derive Clone
+pub newtype Input = Input
+  pub inner (Arc (dyn Lines + Send + Sync))
 
-pub env : Stdout -> Stderr -> Exit -> AppEnv
-env out err exit = HCons (Arc::new out) (HCons (Arc::new err) (HCons (Arc::new exit) HNil))
+@derive Clone
+pub newtype Http = Http
+  pub inner (Arc (dyn Web + Send + Sync))
+
+@derive Clone
+pub newtype Store = Store
+  pub inner (Arc (dyn Disk + Send + Sync))
+
+@derive Clone
+pub newtype Time = Time
+  pub inner (Arc (dyn Clock + Send + Sync))
+
+pub type AppEnv = caps!(Stdout, Stderr, Exit, Input, Http, Store, Time)
+
+-- The world, in one value: what `env` is built from.
+@derive Clone
+pub data World
+  pub out   Stdout
+  pub err   Stderr
+  pub exit  Exit
+  pub input Input
+  pub http  Http
+  pub store Store
+  pub time  Time
+
+pub env : World -> AppEnv
+env w = HCons (Arc::new w.out) (HCons (Arc::new w.err) (HCons (Arc::new w.exit) (HCons (Arc::new w.input) (HCons (Arc::new w.http) (HCons (Arc::new w.store) (HCons (Arc::new w.time) HNil))))))

@@ -1,0 +1,173 @@
+-- A response body to the text an agent reads (pure): an HTML page's main
+-- content as Markdown, readability-style (dom_smoothie, a port of Mozilla's
+-- readability.js), or what a CSS selector picks; text as it is. Images, forms,
+-- scripts and text hidden from a reader never reach the Markdown.
+
+import dom_smoothie::dom_query::{Document, Selection}
+import dom_smoothie::{Config, Readability, TextMode}
+
+@derive Debug Clone PartialEq Eq
+pub data Page
+  pub title    String
+  pub markdown String
+
+-- Never part of what an agent reads.
+pub const NOISE : &str = "script, style, noscript, template, iframe, object, embed, svg, canvas, img, picture, video, audio, source, link, meta, button, input, select, textarea, form, dialog, [hidden], [aria-hidden=true], a.anchor, a.doc-anchor, a.headerlink, summary.hideme"
+
+-- Page chrome, dropped when readability finds no article and the body is used.
+pub const CHROME : &str = "nav, header, footer, aside, [role=navigation], [role=banner], [role=contentinfo]"
+
+pub is_html : &str -> &str -> bool
+is_html content_type body =
+  start = ((body.trim_start ().chars ().take 14).collect () : String).to_lowercase ()
+  content_type.contains "html" || start.starts_with "<!doctype html" || start.starts_with "<html"
+
+pub is_text : &str -> bool
+is_text ct = ct.is_empty () || ct.starts_with "text/" || ["json", "xml", "javascript", "markdown", "yaml", "toml"].iter ().any (\k -> ct.contains (*k))
+
+-- Runs of blank lines squeezed to one, trailing spaces dropped.
+pub tidy : &str -> String
+tidy text =
+  mut out   = String::new ()
+  mut blank = false
+  mut it    = text.lines ()
+  loop
+    Some raw = it.next () else break
+    line = raw.trim_end ()
+    | line.is_empty () = blank := true
+    | _                =
+      | blank && !(out.is_empty ()) = out.push '\n'
+
+      blank := false
+      out.push_str line
+      out.push '\n'
+  out
+
+-- Each match as Markdown, one after the other.
+markdown_of : &Selection -> String
+markdown_of sel = ((sel.nodes ().iter ().map (\n -> (n.md None).to_string ())).collect () : Vec String).join "\n\n"
+
+-- The document without what no agent reads.
+cleaned : &str -> Document
+cleaned html =
+  doc = Document::from html
+  (doc.select NOISE).remove ()
+  -- A link within the page is its text; a title attribute is not read.
+  (doc.select "a[href^='#']").rename "span"
+  (doc.select "[title]").remove_attr "title"
+  doc
+
+-- The page's own main region without its chrome, if it marks one: its one
+-- article, when it holds exactly one.
+pub landmark : &str -> Option String
+landmark html =
+  doc = cleaned html
+  (doc.select CHROME).remove ()
+  main     = (doc.select "main, [role=main]").first ()
+  articles = main.select "article"
+  | articles.length () == 1 = Some $ tidy $ &markdown_of (&articles)
+  | main.exists ()          = Some $ tidy $ &markdown_of (&main)
+  | _                       = None
+
+-- The body without its chrome: what is read when nothing else is found.
+body_markdown : &str -> String
+body_markdown html =
+  doc = cleaned html
+  (doc.select CHROME).remove ()
+  tidy $ &markdown_of (&doc.select "body")
+
+-- Readability's article, unless it kept under 70% of the main region's text:
+-- then it dropped content (rustdoc's signatures, say) and the region is read.
+pub chosen : Option Page -> Option String -> String -> Page
+chosen article region title =
+  region_chars = region.as_ref ().map_or 0 (\r -> r.chars ().count ())
+  | article is Some p =
+    | p.markdown.chars ().count () * 10 >= region_chars * 7 = p
+    | _                                                     = Page {
+      title,
+      markdown = region.unwrap_or_default (),
+    }
+  | _                 = Page {
+    title,
+    markdown = region.unwrap_or_default (),
+  }
+
+readable : Document -> &str -> Option Page
+readable doc url =
+  mut cfg = Config::default ()
+  cfg.text_mode := TextMode::Markdown
+  cfg.strict_visibility := true
+  mut reader = ((Readability::with_document doc (Some url) (Some cfg)).ok ())?
+  article    = ((reader.parse ()).ok ())?
+  markdown   = tidy (&article.text_content)
+  | markdown.trim ().is_empty () = None
+  | _                            = Some (Page {
+    title = article.title.trim ().to_string (),
+    markdown,
+  })
+
+-- An HTML page's main content, or the matches of `selector`.
+pub html_page : &str -> &str -> Option (&str) -> Result Page String
+html_page html url selector =
+  doc   = cleaned html
+  title = ((doc.select "title").text ()).trim ().to_string ()
+  | selector is Some sel =
+    | doc.try_select sel is Some found = Ok (Page {
+      title,
+      markdown = tidy (&markdown_of (&found)),
+    })
+    | _                                = Err "the selector {sel} matches nothing on the page"
+  | _                    =
+    p = chosen (readable doc url) (landmark html) (title.clone ())
+    | p.markdown.trim ().is_empty () = Ok (Page {
+      title,
+      markdown = body_markdown html,
+    })
+    | _                              = Ok p
+
+-- Any response body to a page, or why it is not text.
+pub page : &str -> &str -> &str -> Option (&str) -> Result Page String
+page content_type body url selector =
+  | is_html content_type body   = html_page body url selector
+  | content_type.contains "pdf" = Err $ "a PDF: vweb 0.1 does not extract PDF text".to_string ()
+  | is_text content_type        = Ok (Page {
+    title = String::new (),
+    markdown = body.to_string (),
+  })
+  | _                           = Err "{content_type} is not text"
+
+test "content types: HTML by type or by its first bytes; text as it is"
+  assert! \-> is_html "text/html; charset=utf-8" ""
+  assert! \-> is_html "" "  <!DOCTYPE html><p>x"
+  assert! \-> is_html "application/octet-stream" "<HTML>"
+  assert! \-> !(is_html "text/plain" "hello")
+  assert_eq! \-> page "text/plain" "a\nb" "u" None \-> Ok (Page {
+    title = String::new (),
+    markdown = "a\nb".to_string (),
+  })
+  assert! \-> (page "application/json" "{{}}" "u" None).is_ok ()
+  assert_eq! \-> page "application/pdf" "%PDF" "u" None \-> Err ("a PDF: vweb 0.1 does not extract PDF text".to_string ())
+  assert_eq! \-> page "image/png" "x" "u" None \-> Err ("image/png is not text".to_string ())
+
+test "tidy squeezes blank runs and trailing spaces"
+  assert_eq! \-> tidy "\n\na  \n\n\n\nb\n \nc" \-> "a\n\nb\n\nc\n"
+
+test "a selector picks its matches, or says it matched nothing"
+  html = "<html><head><title> T </title></head><body><nav>menu</nav><div id=x><h2>Hi</h2><p>there <img src=a.png></p></div></body></html>"
+  got  = (html_page html "https://e.org/" (Some "#x")).expect "matched"
+  assert_eq! \-> got.title \-> "T"
+  assert_eq! \-> got.markdown \-> "## Hi\n\nthere\n"
+  assert_eq! \-> html_page html "https://e.org/" (Some "#nope") \-> Err ("the selector #nope matches nothing on the page".to_string ())
+
+test "a page without an article falls back to its body, without the chrome"
+  html = "<html><head><title>Tiny</title></head><body><header>site</header><main><p>Just one line.</p></main><footer>(c)</footer></body></html>"
+  got  = (html_page html "https://e.org/" None).expect "page"
+  assert_eq! \-> got.title \-> "Tiny"
+  assert! \-> got.markdown.contains "Just one line." \-> "{got.markdown}"
+  assert! \-> !(got.markdown.contains "(c)") \-> "{got.markdown}"
+  bare = (html_page "<html><body><p>only body</p></body></html>" "https://e.org/" None).expect "page"
+  assert! \-> bare.markdown.contains "only body" \-> "{bare.markdown}"
+
+test "readability that finds nothing is no page"
+  assert_eq! \-> readable (Document::from "") "https://e.org/" \-> None
+  assert_eq! \-> readable (Document::from "<html><body><p> </p></body></html>") "https://e.org/" \-> None

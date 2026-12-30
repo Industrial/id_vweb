@@ -1,6 +1,8 @@
--- The binary itself: what it prints, and its exit codes.
+-- The binary itself: what it prints, and its exit codes. No network: the MCP
+-- server is driven on stdin, and nothing here searches or fetches.
 
-import std::process::{Command, Output}
+import std::io::Write
+import std::process::{Command, Output, Stdio}
 
 const BIN : &str = env! \-> "CARGO_BIN_EXE_vweb"
 
@@ -18,21 +20,43 @@ out o = (String::from_utf8_lossy (&o.stdout)).into_owned ()
 err : &Output -> String
 err o = (String::from_utf8_lossy (&o.stderr)).into_owned ()
 
-test "it greets the world, or a name, and exits 0"
-  world = run (&[])
-  assert_eq! \-> world.status.code () \-> Some 0
-  assert_eq! \-> out (&world) \-> "hello, world\n"
-  assert_eq! \-> err (&world) \-> ""
-  ada = run (&["ada"])
-  assert_eq! \-> out (&ada) \-> "hello, ada\n"
+-- `vweb mcp` with `input` on stdin, stdin then closed.
+mcp : &str -> Output
+mcp input =
+  mut c = Command::new BIN
+  c.arg "mcp"
+  c.stdin (Stdio::piped ())
+  c.stdout (Stdio::piped ())
+  c.env "XDG_CACHE_HOME" (std::env::temp_dir ())
+  mut child = (c.spawn ()).expect "the binary runs"
+  mut stdin = (child.stdin.take ()).expect "its stdin"
+  (stdin.write_all (input.as_bytes ())).expect "written"
+  drop stdin
+  (child.wait_with_output ()).expect "it ends"
 
-test "--version says the crate's version"
+test "--version says the crate's version, --help the usage"
   v = run (&["--version"])
   assert_eq! \-> v.status.code () \-> Some 0
   assert_eq! \-> out (&v) \-> format! \-> "vweb {VERSION}\n"
+  h = run (&["--help"])
+  assert! \-> (out (&h)).starts_with "usage: vweb search" \-> "{out (&h)}"
 
 test "a bad command line exits 2 with the usage on stderr"
-  bad = run (&["--loud"])
+  bad = run (&["fetch", "a", "b"])
   assert_eq! \-> bad.status.code () \-> Some 2
   assert_eq! \-> out (&bad) \-> ""
   assert! \-> (err (&bad)).contains "usage: vweb" \-> "{err (&bad)}"
+
+test "fetch refuses what is not an http(s) URL, exit 1"
+  bad = run (&["fetch", "file:///etc/passwd"])
+  assert_eq! \-> bad.status.code () \-> Some 1
+  assert_eq! \-> err (&bad) \-> "not an http(s) URL: file:///etc/passwd\n"
+
+test "mcp: initialize and tools/list on stdin, the answers on stdout, exit 0 at its end"
+  o = mcp "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2025-03-26\"}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}}\n"
+  assert_eq! \-> o.status.code () \-> Some 0
+  text  = out (&o)
+  lines = text.lines ().collect () : Vec &str
+  assert_eq! \-> lines.len () \-> 2
+  assert! \-> lines[0].contains "\"protocolVersion\":\"2025-03-26\"" \-> "{text}"
+  assert! \-> lines[1].contains "\"name\":\"search\"" && lines[1].contains "\"name\":\"fetch\"" \-> "{text}"
