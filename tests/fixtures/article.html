@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Why we moved our queue to SQLite | The Plain Blog</title>
+  <meta name="description" content="A write-up of moving a job queue from Redis to SQLite.">
+  <link rel="stylesheet" href="/style.css">
+  <script>window.analytics = { track: function () {} };</script>
+  <style>.hidden { display: none }</style>
+</head>
+<body>
+  <header class="site-header">
+    <a href="/" class="logo"><img src="/logo.png" alt="The Plain Blog"></a>
+    <nav><ul><li><a href="/">Home</a></li><li><a href="/archive">Archive</a></li><li><a href="/about">About</a></li></ul></nav>
+  </header>
+  <div class="layout">
+    <aside class="sidebar">
+      <h3>Popular posts</h3>
+      <ul><li><a href="/p/1">Ten things about cron</a></li><li><a href="/p/2">Our on-call rota</a></li></ul>
+      <form action="/subscribe"><input type="email" placeholder="you@example.org"><button>Subscribe</button></form>
+    </aside>
+    <main>
+      <article class="post">
+        <h1>Why we moved our queue to SQLite</h1>
+        <p class="byline">By <a href="/authors/ada">Ada Example</a> on <time datetime="2026-11-02">2 November 2026</time></p>
+        <p>For three years our background jobs lived in Redis. It was fast, and it was one more thing to run.
+        This post explains why we moved the queue into the SQLite database the application already uses,
+        what broke on the way, and what we would do differently.</p>
+        <h2>What we had</h2>
+        <p>Each web process pushed jobs with <code>LPUSH</code> and a pool of workers popped them with
+        <code>BRPOPLPUSH</code> into a processing list. A reaper moved stale entries back. It worked,
+        but every incident review had a line about the reaper.</p>
+        <img src="/img/before.png" alt="The old architecture">
+        <h2>What we built</h2>
+        <p>A single <code>jobs</code> table with a status column, claimed by an <code>UPDATE … RETURNING</code>
+        in one statement:</p>
+        <pre><code>UPDATE jobs SET status = 'running', claimed_at = now()
+WHERE id = (SELECT id FROM jobs WHERE status = 'queued' ORDER BY id LIMIT 1)
+RETURNING id, payload;</code></pre>
+        <p>With WAL mode on, readers never block the claiming writer, and a crashed worker's job is found by
+        a plain query on <code>claimed_at</code>.</p>
+        <h2>Numbers</h2>
+        <table>
+          <thead><tr><th>Measure</th><th>Redis</th><th>SQLite</th></tr></thead>
+          <tbody>
+            <tr><td>Jobs per second</td><td>9,000</td><td>4,100</td></tr>
+            <tr><td>p99 claim latency</td><td>2 ms</td><td>3 ms</td></tr>
+            <tr><td>Services to run</td><td>2</td><td>1</td></tr>
+          </tbody>
+        </table>
+        <p>We need about 300 jobs per second at peak, so the lower ceiling does not matter to us.</p>
+        <h2>What we would do differently</h2>
+        <ul>
+          <li>Measure the peak first; we spent a week on a benchmark we did not need.</li>
+          <li>Keep the old queue readable for a release, so a rollback loses nothing.</li>
+          <li>Index <code>(status, id)</code> from the start.</li>
+        </ul>
+        <blockquote><p>The best queue is the one you do not have to page anyone about.</p></blockquote>
+        <p>Thanks to <a href="https://example.org/~bob">Bob</a> for reading a draft.</p>
+      </article>
+      <section class="comments">
+        <h3>3 comments</h3>
+        <div class="comment"><p>Nice. Did you try Postgres SKIP LOCKED?</p></div>
+      </section>
+    </main>
+  </div>
+  <footer><p>© 2026 The Plain Blog · <a href="/rss">RSS</a></p></footer>
+  <div class="cookie-banner" aria-hidden="true">We use cookies. <button>OK</button></div>
+</body>
+</html>
