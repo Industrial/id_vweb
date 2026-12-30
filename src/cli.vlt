@@ -1,42 +1,156 @@
--- The command line, read without touching anything (pure).
+-- The command line, read without touching anything (pure). The MCP tools take
+-- the same arguments and are checked by the same functions (`number`).
 
-pub const USAGE : &str = "usage: vweb [NAME]\n       vweb --version | --help\n\n  Greets NAME (default: world). Replace this program with your tool."
+pub const USAGE : &str = "usage: vweb search QUERY... [--limit N]\n       vweb fetch URL [--max-tokens N] [--selector CSS]\n       vweb mcp\n       vweb --version | --help\n\n  search  SearXNG results: title, url, one-line snippet, deduplicated\n  fetch   the page's main content as Markdown, secrets redacted; past\n          --max-tokens the rest goes to a file whose path is printed\n  mcp     both tools as an MCP server on stdio"
+
+pub const DEFAULT_LIMIT : usize = 10
+pub const MAX_LIMIT : usize = 50
+pub const DEFAULT_MAX_TOKENS : usize = 6000
+pub const MAX_TOKENS : usize = 1000000
+
+@derive Debug Clone PartialEq Eq
+pub data Searching
+  pub query String
+  pub limit usize
+
+@derive Debug Clone PartialEq Eq
+pub data Fetching
+  pub url        String
+  pub max_tokens usize
+  pub selector   (Option String)
 
 @derive Debug Clone PartialEq Eq
 pub data Command
-  = Greet String
+  = Search Searching
+  | Fetch Fetching
+  | Mcp
   | Help
   | Version
+
+takes_value : &str -> bool
+takes_value word = word == "--limit" || word == "--max-tokens" || word == "--selector"
+
+-- The value after `flag`, if the flag is there.
+pub value_of : &[String] -> &str -> Result (Option String) String
+value_of args flag =
+  | args.iter ().position (\a -> a == flag) is Some i =
+    | args.get (i + 1) is Some v = Ok $ Some $ v.clone ()
+    | _                          = Err "{flag} needs a value"
+  | _                                                 = Ok None
+
+-- The words that are not options' values.
+pub positional : &[String] -> Vec String
+positional args =
+  mut out  = Vec::new ()
+  mut skip = false
+  mut it   = args.iter ()
+  loop
+    Some a = it.next () else break
+    | skip          = skip := false
+    | takes_value a = skip := true
+    | _             = out.push (a.clone ())
+  out
+
+-- A number from 1 to `max`.
+pub number : &str -> &str -> usize -> Result usize String
+number text flag max =
+  parsed = text.parse () : Result usize std::num::ParseIntError
+  | parsed is Ok n && n > 0 && n <= max = Ok n
+  | _                                   = Err "{flag} takes a number from 1 to {max}, not {text}"
+
+-- The first word that looks like an option.
+unknown : &[String] -> Option String
+unknown words = (words.iter ().find (\w -> w.starts_with '-' && w.len () > 1)).cloned ()
+
+search_of : &[String] -> Result Command String
+search_of rest =
+  words = positional rest
+  | unknown (&words) is Some flag = return Err "no option named {flag}"
+
+  limit =
+    | (value_of rest "--limit")? is Some v = (number (&v) "--limit" MAX_LIMIT)?
+    | _                                    = DEFAULT_LIMIT
+  query = words.join " "
+  | query.trim ().is_empty () = Err $ "search needs a QUERY".to_string ()
+  | _                         = Ok $ Command::Search (Searching {
+    query,
+    limit,
+  })
+
+fetch_of : &[String] -> Result Command String
+fetch_of rest =
+  words = positional rest
+  | unknown (&words) is Some flag = return Err "no option named {flag}"
+
+  | words.len () != 1 = return Err "fetch takes one URL, not {words.len ()}"
+
+  max_tokens =
+    | (value_of rest "--max-tokens")? is Some v = (number (&v) "--max-tokens" MAX_TOKENS)?
+    | _                                         = DEFAULT_MAX_TOKENS
+  selector = (value_of rest "--selector")?
+  Ok $ Command::Fetch (Fetching {
+    url = words[0].clone (),
+    max_tokens,
+    selector,
+  })
 
 -- The arguments after the program's name.
 pub parse_args : &[String] -> Result Command String
 parse_args args =
-  first = (args.first ()).map_or "" (\a -> a.as_str ())
-  | args.len () > 1                    = Err "one NAME at most, not {args.len ()} arguments"
-  | first == "--help" || first == "-h" = Ok Command::Help
-  | first == "--version"               = Ok Command::Version
-  | first.starts_with '-'              = Err "no option named {first}"
-  | first.is_empty ()                  = Ok (Command::Greet ("world".to_string ()))
-  | _                                  = Ok (Command::Greet (first.to_string ()))
-
--- What `Greet` prints.
-pub greeting : &str -> String
-greeting name = "hello, {name}\n"
+  first = args.first ().map_or "" (\a -> a.as_str ())
+  rest  = (args.get (1..args.len ())).unwrap_or (&[])
+  | first is "--help" or "-h" or "help" = Ok Command::Help
+  | first is "--version"                = Ok Command::Version
+  | first is "mcp" && rest.is_empty ()  = Ok Command::Mcp
+  | first is "mcp"                      = Err $ "mcp takes no arguments".to_string ()
+  | first is "search"                   = search_of rest
+  | first is "fetch"                    = fetch_of rest
+  | first is ""                         = Err $ "a command is needed".to_string ()
+  | _                                   = Err "no command named {first}"
 
 @cfg test
-words : &[&str] -> Vec String
-words xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
+words : &str -> Vec String
+words line = (line.split_whitespace ().map (\s -> s.to_string ())).collect ()
 
-test "a name, or the world"
-  assert_eq! \-> parse_args (&[]) \-> Ok (Command::Greet ("world".to_string ()))
-  assert_eq! \-> parse_args (&words (&["ada"])) \-> Ok (Command::Greet ("ada".to_string ()))
-  assert_eq! \-> greeting "ada" \-> "hello, ada\n"
+test "search: the query is every plain word, the limit an option"
+  assert_eq! \-> parse_args (&words "search rust  async book") \-> Ok (Command::Search (Searching {
+    query = "rust async book".to_string (),
+    limit = DEFAULT_LIMIT,
+  }))
+  assert_eq! \-> parse_args (&words "search --limit 3 tokio") \-> Ok (Command::Search (Searching {
+    query = "tokio".to_string (),
+    limit = 3,
+  }))
 
-test "help and version"
-  assert_eq! \-> parse_args (&words (&["--help"])) \-> Ok Command::Help
-  assert_eq! \-> parse_args (&words (&["-h"])) \-> Ok Command::Help
-  assert_eq! \-> parse_args (&words (&["--version"])) \-> Ok Command::Version
+test "fetch: one URL, a token budget and a selector"
+  assert_eq! \-> parse_args (&words "fetch https://a.b/c --max-tokens 50 --selector main") \-> Ok (Command::Fetch (Fetching {
+    url = "https://a.b/c".to_string (),
+    max_tokens = 50,
+    selector = Some ("main".to_string ()),
+  }))
+  assert_eq! \-> parse_args (&words "fetch https://a.b/c") \-> Ok (Command::Fetch (Fetching {
+    url = "https://a.b/c".to_string (),
+    max_tokens = DEFAULT_MAX_TOKENS,
+    selector = None,
+  }))
+
+test "mcp, help and version"
+  assert_eq! \-> parse_args (&words "mcp") \-> Ok Command::Mcp
+  assert_eq! \-> parse_args (&words "--help") \-> Ok Command::Help
+  assert_eq! \-> parse_args (&words "-h") \-> Ok Command::Help
+  assert_eq! \-> parse_args (&words "--version") \-> Ok Command::Version
 
 test "what is refused, and why"
-  assert_eq! \-> parse_args (&words (&["--loud"])) \-> Err ("no option named --loud".to_string ())
-  assert_eq! \-> parse_args (&words (&["a", "b"])) \-> Err ("one NAME at most, not 2 arguments".to_string ())
+  e = \line : &str -> parse_args (&words line)
+  assert_eq! \-> e "" \-> Err ("a command is needed".to_string ())
+  assert_eq! \-> e "browse x" \-> Err ("no command named browse".to_string ())
+  assert_eq! \-> e "mcp now" \-> Err ("mcp takes no arguments".to_string ())
+  assert_eq! \-> e "search" \-> Err ("search needs a QUERY".to_string ())
+  assert_eq! \-> e "search x --loud" \-> Err ("no option named --loud".to_string ())
+  assert_eq! \-> e "search x --limit" \-> Err ("--limit needs a value".to_string ())
+  assert_eq! \-> e "search x --limit 0" \-> Err ("--limit takes a number from 1 to 50, not 0".to_string ())
+  assert_eq! \-> e "search x --limit many" \-> Err ("--limit takes a number from 1 to 50, not many".to_string ())
+  assert_eq! \-> e "fetch" \-> Err ("fetch takes one URL, not 0".to_string ())
+  assert_eq! \-> e "fetch a b" \-> Err ("fetch takes one URL, not 2".to_string ())
+  assert_eq! \-> e "fetch a -x" \-> Err ("no option named -x".to_string ())
+  assert_eq! \-> e "fetch a --max-tokens 0" \-> Err ("--max-tokens takes a number from 1 to 1000000, not 0".to_string ())

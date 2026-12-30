@@ -1,0 +1,24 @@
+-- How much of a page goes back inline (pure). Tokens are estimated at four
+-- characters each, the usual figure for English text and Markdown.
+
+pub tokens : &str -> usize
+tokens text = (text.chars ().count ()).div_ceil 4
+
+-- The longest head of `text` within `max` tokens, ending at a line break when
+-- there is one in its second half.
+pub head : &str -> usize -> &str
+head text max =
+  Some (end, _) = text.char_indices ().nth (max * 4) else return text
+  cut = &text[0..end]
+  | cut.rfind '\n' is Some i && i >= end / 2 = &text[0..i + 1]
+  | _                                        = cut
+
+test "tokens are a quarter of the characters, rounded up"
+  assert_eq! \-> tokens "" \-> 0
+  assert_eq! \-> tokens "abcde" \-> 2
+  assert_eq! \-> tokens "ééééé" \-> 2
+
+test "the head ends at a line break in its second half, or mid-line"
+  assert_eq! \-> head "short" 10 \-> "short"
+  assert_eq! \-> head "aaaa\nbbbb\ncccc" 3 \-> "aaaa\nbbbb\n"
+  assert_eq! \-> head "a\nbbbbbbbbbbbbbbb" 2 \-> "a\nbbbbbb"

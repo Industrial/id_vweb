@@ -1,0 +1,35 @@
+-- Fixture pages to the Markdown an agent reads: tests/fixtures/NAME.html
+-- through extraction and redaction must give tests/golden/NAME.md exactly.
+-- VWEB_BLESS=1 rewrites the golden files (review the diff before committing).
+
+import id_vweb::extract::page
+import id_vweb::redact::redacted
+import id_vweb::tools::composed
+
+const ROOT : &str = env! \-> "CARGO_MANIFEST_DIR"
+
+-- What `vweb fetch` would print for the fixture, its notes left out.
+shown : &str -> &str -> String
+shown name url =
+  html = (std::fs::read_to_string "{ROOT}/tests/fixtures/{name}.html").expect "the fixture"
+  p    = (page "text/html; charset=utf-8" (&html) url None).expect "a page"
+  (redacted (&composed (&p) url url)).0
+
+check : &str -> &str -> ()
+check name url =
+  got    = shown name url
+  golden = "{ROOT}/tests/golden/{name}.md"
+  | std::env::var_os "VWEB_BLESS" is Some _ = (std::fs::write (&golden) (&got)).expect "blessed"
+
+  want = (std::fs::read_to_string (&golden)).unwrap_or_default ()
+  assert! \-> got == want \-> "{name}: got\n{got}\n--- want\n{want}"
+  ()
+
+test "a blog post: the article, without header, sidebar, comments and footer"
+  check "article" "https://blog.example.org/2026/11/sqlite-queue"
+
+test "a rustdoc page: the item and its methods, without the sidebar"
+  check "docs" "https://docs.example.org/backoffkit/policy/struct.Retry.html"
+
+test "a GitHub repository page: the README, without the repository chrome"
+  check "readme" "https://github.com/example/tinyhttp"

@@ -1,0 +1,217 @@
+-- The fetch cache's decisions (pure): when a stored copy answers alone, when it
+-- is revalidated with ETag / Last-Modified, and what a response makes of it.
+-- Plus the entry's file format, JSON, and its file name.
+
+import serde_json::{Map, Value}
+
+-- A copy younger than this is served without asking the server.
+pub const FRESH_SECS : u64 = 900
+
+@derive Debug Clone PartialEq Eq
+pub data Request
+  pub url      String
+  pub etag     (Option String)
+  pub modified (Option String)
+
+@derive Debug Clone PartialEq Eq
+pub data Response
+  pub status       u16
+  -- Where the redirects ended.
+  pub url          String
+  pub etag         (Option String)
+  pub modified     (Option String)
+  pub content_type String
+  pub body         String
+
+@derive Debug Clone PartialEq Eq
+pub data Entry
+  pub url          String
+  pub etag         (Option String)
+  pub modified     (Option String)
+  pub content_type String
+  pub body         String
+  -- When the server last confirmed it, in seconds since the epoch.
+  pub stored       u64
+
+@derive Debug Clone PartialEq Eq
+pub data Plan
+  -- The stored copy, as it is.
+  = Fresh Entry
+  -- Ask the server, conditionally when a copy is stored.
+  | Get Request
+
+@derive Debug Clone PartialEq Eq
+pub data Settled
+  pub entry Entry
+  -- Write `entry` back to the cache.
+  pub save  bool
+  -- Said under the page: a stale copy, and why.
+  pub note  (Option String)
+
+pub plan : &str -> Option Entry -> u64 -> Plan
+plan url stored now =
+  | stored is Some e && now.saturating_sub e.stored < FRESH_SECS = Plan::Fresh e
+  | stored is Some e                                             = Plan::Get (Request {
+    url = url.to_string (),
+    etag = e.etag,
+    modified = e.modified,
+  })
+  | _                                                            = Plan::Get (Request {
+    url = url.to_string (),
+    etag = None,
+    modified = None,
+  })
+
+entry_of : Response -> u64 -> Entry
+entry_of r now = Entry {
+  url = r.url,
+  etag = r.etag,
+  modified = r.modified,
+  content_type = r.content_type,
+  body = r.body,
+  stored = now,
+}
+
+-- What the response makes of the stored copy.
+pub settle : Option Entry -> Result Response String -> u64 -> Result Settled String
+settle stored got now =
+  | got is Err why =
+    | stored is Some e = Ok (Settled {
+      entry = e,
+      save = false,
+      note = Some "stale copy: {why}",
+    })
+    | _                = Err why
+  | got is Ok r    =
+    | r.status == 304                     =
+      | stored is Some e = Ok (Settled {
+        entry = Entry {
+          stored = now,
+          ...e
+        },
+        save = true,
+        note = None,
+      })
+      | _                = Err $ "HTTP 304".to_string ()
+    | r.status >= 200 && r.status < 300   = Ok (Settled {
+      entry = entry_of r now,
+      save = true,
+      note = None,
+    })
+    | _                                   = Err "HTTP {r.status}"
+
+-- A file name for a URL: FNV-1a, 64 bits, in hex.
+pub key : &str -> String
+key url =
+  mut h  = 0xcbf29ce484222325 : u64
+  mut it = url.bytes ()
+  loop
+    Some b = it.next () else break
+    h := (h ^ u64::from b).wrapping_mul 0x100000001b3
+  format! \-> "{h:016x}"
+
+opt : &Value -> &str -> Option String
+opt v k = ((v.get k).and_then (\x -> x.as_str ())).map (\s -> s.to_string ())
+
+optional : &Option String -> Value
+optional o = (o.as_deref ()).map_or Value::Null Value::from
+
+pub to_json : &Entry -> String
+to_json e =
+  mut m = Map::new ()
+  m.insert ("url".to_string ()) (Value::from (e.url.as_str ()))
+  m.insert ("etag".to_string ()) (optional (&e.etag))
+  m.insert ("modified".to_string ()) (optional (&e.modified))
+  m.insert ("content_type".to_string ()) (Value::from (e.content_type.as_str ()))
+  m.insert ("body".to_string ()) (Value::from (e.body.as_str ()))
+  m.insert ("stored".to_string ()) (Value::from e.stored)
+  (Value::Object m).to_string ()
+
+-- A stored entry, or None for anything unreadable (it is fetched again).
+pub from_json : &str -> Option Entry
+from_json s =
+  v = ((serde_json::from_str s : Result Value serde_json::Error).ok ())?
+  body   = (opt (&v) "body")?
+  stored = ((v.get "stored").and_then (\x -> x.as_u64 ()))?
+  Some (Entry {
+    url = (opt (&v) "url").unwrap_or_default (),
+    etag = opt (&v) "etag",
+    modified = opt (&v) "modified",
+    content_type = (opt (&v) "content_type").unwrap_or_default (),
+    body,
+    stored,
+  })
+
+@cfg test
+some : &str -> Option String
+some s = Some (s.to_string ())
+
+@cfg test
+stored_at : u64 -> Entry
+stored_at t = Entry {
+  url = "https://x.org/final".to_string (),
+  etag = some "\"v1\"",
+  modified = some "Tue, 29 Dec 2026 10:00:00 GMT",
+  content_type = "text/html".to_string (),
+  body = "<p>old</p>".to_string (),
+  stored = t,
+}
+
+@cfg test
+answer : u16 -> Response
+answer status = Response {
+  status,
+  url = "https://x.org/final".to_string (),
+  etag = some "\"v2\"",
+  modified = None,
+  content_type = "text/html".to_string (),
+  body = "<p>new</p>".to_string (),
+}
+
+test "plan: a fresh copy alone, an older one revalidated, none fetched"
+  assert_eq! \-> plan "u" (Some (stored_at 1000)) (1000 + FRESH_SECS - 1) \-> Plan::Fresh (stored_at 1000)
+  assert_eq! \-> plan "u" (Some (stored_at 1000)) (1000 + FRESH_SECS) \-> Plan::Get (Request {
+    url = "u".to_string (),
+    etag = some "\"v1\"",
+    modified = some "Tue, 29 Dec 2026 10:00:00 GMT",
+  })
+  assert_eq! \-> plan "u" None 5 \-> Plan::Get (Request {
+    url = "u".to_string (),
+    etag = None,
+    modified = None,
+  })
+
+test "settle: 304 keeps the copy, 2xx replaces it, other statuses fail"
+  kept = (settle (Some (stored_at 1)) (Ok (answer 304)) 50).expect "kept"
+  assert_eq! \-> kept.entry.body \-> "<p>old</p>"
+  assert_eq! \-> kept.entry.stored \-> 50
+  assert! \-> kept.save && kept.note.is_none ()
+  fresh = (settle (Some (stored_at 1)) (Ok (answer 200)) 60).expect "fresh"
+  assert_eq! \-> fresh.entry.body \-> "<p>new</p>"
+  assert_eq! \-> fresh.entry.etag \-> some "\"v2\""
+  assert_eq! \-> settle None (Ok (answer 404)) 1 \-> Err ("HTTP 404".to_string ())
+  assert_eq! \-> settle None (Ok (answer 304)) 1 \-> Err ("HTTP 304".to_string ())
+
+test "settle: a failed request serves a stored copy, marked stale"
+  stale = (settle (Some (stored_at 1)) (Err ("timed out".to_string ())) 70).expect "stale"
+  assert_eq! \-> stale.entry \-> stored_at 1
+  assert! \-> !stale.save
+  assert_eq! \-> stale.note \-> some "stale copy: timed out"
+  assert_eq! \-> settle None (Err ("refused".to_string ())) 1 \-> Err ("refused".to_string ())
+
+test "entries round-trip through JSON; anything else is no entry"
+  e = stored_at 7
+  assert_eq! \-> from_json (&to_json (&e)) \-> Some (e)
+  plain = Entry {
+    etag = None,
+    modified = None,
+    ...stored_at 8
+  }
+  assert_eq! \-> from_json (&to_json (&plain)) \-> Some (plain)
+  assert_eq! \-> from_json "not json" \-> None
+  assert_eq! \-> from_json "{{\"stored\":1}}" \-> None
+
+test "keys are stable hex"
+  assert_eq! \-> key "" \-> "cbf29ce484222325"
+  assert_eq! \-> (key "https://a").len () \-> 16
+  assert! \-> key "https://a" != key "https://b"

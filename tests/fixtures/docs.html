@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Retry in backoffkit::policy - Rust</title>
+  <link rel="stylesheet" href="../static/rustdoc.css">
+  <script src="../static/main.js" defer></script>
+</head>
+<body class="rustdoc struct">
+  <nav class="sidebar">
+    <div class="sidebar-crate"><h2><a href="../backoffkit/index.html">backoffkit</a><span class="version">0.4.2</span></h2></div>
+    <section><h3><a href="#implementations">Methods</a></h3>
+      <ul class="block method"><li><a href="#method.new">new</a></li><li><a href="#method.with_jitter">with_jitter</a></li><li><a href="#method.delay">delay</a></li></ul>
+    </section>
+    <section><h3><a href="#trait-implementations">Trait Implementations</a></h3>
+      <ul class="block"><li><a href="#impl-Clone-for-Retry">Clone</a></li><li><a href="#impl-Debug-for-Retry">Debug</a></li></ul>
+    </section>
+  </nav>
+  <main>
+    <div class="width-limiter">
+      <rustdoc-search></rustdoc-search>
+      <section id="main-content" class="content">
+        <div class="main-heading">
+          <h1>Struct <span class="struct">Retry</span><button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1>
+          <span class="out-of-band"><a class="src" href="../src/backoffkit/policy.rs.html#12-40">Source</a></span>
+        </div>
+        <pre class="rust item-decl"><code>pub struct Retry { /* private fields */ }</code></pre>
+        <details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary>
+          <div class="docblock">
+            <p>An exponential backoff policy: the delay before attempt <code>n</code> is
+            <code>base * 2^n</code>, capped at <code>max</code>, with optional full jitter.</p>
+            <h2 id="examples"><a class="doc-anchor" href="#examples">§</a>Examples</h2>
+            <pre class="rust rust-example-rendered"><code>use backoffkit::policy::Retry;
+use std::time::Duration;
+
+let policy = Retry::new(Duration::from_millis(100), Duration::from_secs(5));
+assert_eq!(policy.delay(0), Duration::from_millis(100));
+assert_eq!(policy.delay(10), Duration::from_secs(5));</code></pre>
+          </div>
+        </details>
+        <h2 id="implementations" class="section-header">Implementations<a href="#implementations" class="anchor">§</a></h2>
+        <div id="implementations-list">
+          <details class="toggle implementors-toggle" open>
+            <summary><section id="impl-Retry" class="impl"><h3 class="code-header">impl <a class="struct" href="struct.Retry.html">Retry</a></h3></section></summary>
+            <div class="impl-items">
+              <section id="method.new" class="method"><h4 class="code-header">pub fn <a href="#method.new" class="fn">new</a>(base: Duration, max: Duration) -&gt; Self</h4></section>
+              <div class="docblock"><p>A policy that starts at <code>base</code> and never waits longer than <code>max</code>.</p></div>
+              <section id="method.with_jitter" class="method"><h4 class="code-header">pub fn <a href="#method.with_jitter" class="fn">with_jitter</a>(self, on: bool) -&gt; Self</h4></section>
+              <div class="docblock"><p>Full jitter: each delay is drawn uniformly from zero to the computed delay.</p></div>
+              <section id="method.delay" class="method"><h4 class="code-header">pub fn <a href="#method.delay" class="fn">delay</a>(&amp;self, attempt: u32) -&gt; Duration</h4></section>
+              <div class="docblock"><p>The delay before <code>attempt</code> (zero-based). Saturates instead of overflowing.</p>
+                <h5 id="panics"><a class="doc-anchor" href="#panics">§</a>Panics</h5>
+                <p>Never.</p></div>
+            </div>
+          </details>
+        </div>
+        <h2 id="trait-implementations" class="section-header">Trait Implementations<a href="#trait-implementations" class="anchor">§</a></h2>
+        <div id="trait-implementations-list">
+          <section id="impl-Clone-for-Retry" class="impl"><h3 class="code-header">impl Clone for Retry</h3></section>
+          <section id="impl-Debug-for-Retry" class="impl"><h3 class="code-header">impl Debug for Retry</h3></section>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

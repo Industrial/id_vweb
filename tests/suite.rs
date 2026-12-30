@@ -4,6 +4,7 @@
 #![allow(
     clippy::needless_borrow,
     clippy::needless_borrows_for_generic_args,
+    clippy::redundant_pattern_matching,
     clippy::while_let_on_iterator
 )]
 
@@ -15,4 +16,4 @@ macro_rules! voltaic {
     )*};
 }
 
-voltaic!(cli);
+voltaic!(cli, golden);

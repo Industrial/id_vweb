@@ -1,45 +1,18 @@
--- The program over the capabilities in `ports.vlt`. Every decision is a plain
--- function (`outcome`); the effects only print and set the exit status, so the
--- tests below run the whole program on in-memory capabilities.
+-- The program over the capabilities in `ports.vlt`: the command line's
+-- `search` and `fetch` print a tool's answer (stdout, exit 0; stderr, exit 1
+-- for an error), and `mcp` serves both tools on stdio until stdin ends.
+--
+-- The server is one id_effect program: a step that reads one line, answers it
+-- and says whether to go on, repeated on `Schedule::forever` while it does.
 
-import id_effect::{Effect, Need, Never, need}
+import id_effect::{Effect, Need, Never, Schedule, need, succeed}
 
-import crate::cli::{Command, USAGE, greeting, parse_args}
-import crate::ports::{AppEnv, Exit, Stderr, Stdout}
+import crate::cli::{Command, USAGE, parse_args}
+import crate::mcp::respond
+import crate::ports::{AppEnv, Exit, Input, Stderr, Stdout}
+import crate::tools::{Answer, Settings, Tool, run}
 
 pub const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
-
--- What to print on stdout and stderr, and the exit status: 0, or 2 for a bad
--- command line.
-@derive Debug Clone PartialEq Eq
-pub data Outcome
-  pub output String
-  pub error  String
-  pub code   u8
-
-done : String -> Outcome
-done output = Outcome {
-  output,
-  error = String::new (),
-  code = 0,
-}
-
-answer : Command -> Outcome
-answer command =
-  | command is Command::Greet name = done $ greeting (&name)
-  | command is Command::Help       = done "{USAGE}\n"
-  | command is Command::Version    = done "vweb {VERSION}\n"
-
--- The arguments (the program's name left out) to what the program does.
-pub outcome : &[String] -> Outcome
-outcome args =
-  parsed = parse_args args
-  | parsed is Ok command = answer command
-  | parsed is Err why    = Outcome {
-    output = String::new (),
-    error = "vweb: {why}\n{USAGE}\n",
-    code = 2,
-  }
 
 say : String -> Effect () Never AppEnv
 say text =
@@ -56,107 +29,109 @@ exit_with code =
   exit : Need Exit = need ()
   exit.flat_map (move \x -> (x.inner.exit code).any_env ())
 
+next_line : Effect (Option String) Never AppEnv
+next_line =
+  input : Need Input = need ()
+  input.flat_map (move \i -> i.inner.next ().any_env ())
+
 -- Print, then set the status.
-pub program : Vec String -> Effect () Never AppEnv
-program args =
-  o = outcome (&args)
-  code  = o.code
-  error = o.error
-  ((say o.output).flat_map (move \_ -> warn error)).flat_map (move \_ -> exit_with code)
+ended : String -> String -> u8 -> Effect () Never AppEnv
+ended output error code = ((say output).flat_map (move \_ -> warn error)).flat_map (move \_ -> exit_with code)
 
--- In-memory capabilities: printers and an exit status that record what they
--- were given.
+answered : Answer -> Effect () Never AppEnv
+answered a =
+  | a.error = ended (String::new ()) "{a.text}\n" 1
+  | _       = ended a.text (String::new ()) 0
 
-@cfg test
-import std::sync::{Arc, Mutex, PoisonError}
+sent : Option String -> Effect () Never AppEnv
+sent out =
+  | out is Some line = say "{line}\n"
+  | _                = succeed (())
 
-@cfg test
-import id_effect::{Layer, run_test, sync}
+-- One step of the server: a line read and answered; false once stdin has ended.
+step : Settings -> Effect bool Never AppEnv
+step settings = next_line.flat_map (move \line -> stepped settings line)
 
-@cfg test
-import crate::ports::{Exiting, Printer, env}
+stepped : Settings -> Option String -> Effect bool Never AppEnv
+stepped settings line =
+  | line is Some text = (respond settings text).flat_map (move \out -> (sent out).map (\_ -> true))
+  | _                 = succeed false
 
-@cfg test
-data Recorder
-  text (Arc (Mutex String))
+-- The server: `step`, repeated while stdin is open.
+pub serve : Settings -> Effect u64 Never AppEnv
+serve settings = Effect::repeat (move \-> step (settings.clone ())) ((Schedule::forever ()).while_input (\more -> *more))
 
-@cfg test
-instance Printer Recorder
-  print : &Self -> String -> Effect () Never
-  print it text =
-    kept = Arc::clone $ &it.text
-    sync $ move \-> (kept.lock ().unwrap_or_else PoisonError::into_inner).push_str (&text)
-
-@cfg test
-data StatusRecorder
-  code (Arc (Mutex (Option u8)))
-
-@cfg test
-instance Exiting StatusRecorder
-  exit : &Self -> u8 -> Effect () Never
-  exit it code =
-    kept = Arc::clone $ &it.code
-    sync $ move \-> store (&kept) code
+-- The arguments (the program's name left out) to what the program does.
+pub program : Settings -> Vec String -> Effect () Never AppEnv
+program settings args =
+  parsed = parse_args (&args)
+  | parsed is Err why                = ended (String::new ()) "vweb: {why}\n{USAGE}\n" 2
+  | parsed is Ok (Command::Help) = ended "{USAGE}\n" (String::new ()) 0
+  | parsed is Ok (Command::Version) = ended "vweb {VERSION}\n" (String::new ()) 0
+  | parsed is Ok (Command::Search s) = (run settings (Tool::Search s)).flat_map answered
+  | parsed is Ok (Command::Fetch f)  = (run settings (Tool::Fetch f)).flat_map answered
+  | parsed is Ok (Command::Mcp) = (serve settings).flat_map (move \_ -> exit_with 0)
 
 @cfg test
-store : &Mutex (Option u8) -> u8 -> ()
-store cell code =
-  mut held = cell.lock ().unwrap_or_else PoisonError::into_inner
-  *held := Some code
-  ()
-
--- What a run printed and the status it set.
-@derive Debug Clone PartialEq Eq
-@cfg test
-data Ran
-  out  String
-  err  String
-  code (Option u8)
+import crate::memory::{Mem, mem, ok_at, printed, ran}
 
 @cfg test
-ran : &[&str] -> Ran
-ran args =
-  out  = Arc::new $ Mutex::new $ String::new ()
-  err  = Arc::new $ Mutex::new $ String::new ()
-  code = Arc::new $ Mutex::new None
-  printed = Stdout {
-    inner = Arc::new (Recorder {
-      text = Arc::clone $ &out,
-    }),
-  }
-  warned = Stderr {
-    inner = Arc::new (Recorder {
-      text = Arc::clone $ &err,
-    }),
-  }
-  status = Exit {
-    inner = Arc::new (StatusRecorder {
-      code = Arc::clone $ &code,
-    }),
-  }
-  layer = Layer::succeed $ env printed warned status
-  _exit = run_test $ (program ((args.iter ().map (\a -> a.to_string ())).collect ())).provide_layer layer
-  Ran {
-    out = (out.lock ().unwrap_or_else PoisonError::into_inner).clone (),
-    err = (err.lock ().unwrap_or_else PoisonError::into_inner).clone (),
-    code = *(code.lock ().unwrap_or_else PoisonError::into_inner),
-  }
+sx : Settings
+sx = Settings {
+  searxng = "http://sx".to_string (),
+}
 
-test "a greeting on stdout, exit 0"
-  r = ran (&["ada"])
-  assert_eq! \-> r.out \-> "hello, ada\n"
-  assert_eq! \-> r.err \-> ""
-  assert_eq! \-> r.code \-> Some 0
+@cfg test
+words : &str -> Vec String
+words line = (line.split_whitespace ().map (\s -> s.to_string ())).collect ()
 
-test "help and version print and exit 0"
-  help = ran (&["--help"])
-  assert! \-> help.out.starts_with "usage: vweb" \-> "{help.out}"
-  assert_eq! \-> help.code \-> Some 0
-  version = ran (&["--version"])
-  assert_eq! \-> version.out \-> format! \-> "vweb {VERSION}\n"
+@cfg test
+after : &Mem -> &str -> (String, String, Option u8)
+after m line =
+  ran m $ program sx $ words line
+  printed m
 
-test "a bad command line exits 2 with the usage on stderr"
-  r = ran (&["--loud"])
-  assert_eq! \-> r.out \-> ""
-  assert! \-> r.err.starts_with "vweb: no option named --loud\nusage:" \-> "{r.err}"
-  assert_eq! \-> r.code \-> Some 2
+test "help and version print and exit 0; a bad command line exits 2"
+  help = after (&mem (Vec::new ()) (Vec::new ())) "--help"
+  assert! \-> help.0.starts_with "usage: vweb" \-> "{help.0}"
+  assert_eq! \-> help.2 \-> Some 0
+  version = after (&mem (Vec::new ()) (Vec::new ())) "--version"
+  assert_eq! \-> version.0 \-> format! \-> "vweb {VERSION}\n"
+  bad = after (&mem (Vec::new ()) (Vec::new ())) "fetch"
+  assert_eq! \-> bad.0 \-> ""
+  assert! \-> bad.1.starts_with "vweb: fetch takes one URL, not 0\nusage:" \-> "{bad.1}"
+  assert_eq! \-> bad.2 \-> Some 2
+
+@cfg test
+routes : Vec (String, Result crate::cache::Response String)
+routes =
+  body = r#"{"results":[{"url":"https://a.org/","title":"A","content":"about a"}]}"#
+  page = "<html><head><title>Doc</title></head><body><main><p>Readable text.</p></main></body></html>"
+  [
+    ("http://sx/search?q=a&format=json".to_string (), Ok (ok_at "http://sx" "application/json" body None)),
+    ("https://a.org/".to_string (), Ok (ok_at "https://a.org/" "text/html" page None)),
+  ].to_vec ()
+
+test "search and fetch print the answer on stdout; an error goes to stderr, exit 1"
+  m = mem (routes ()) (Vec::new ())
+  found = after (&m) "search a"
+  assert_eq! \-> found \-> ("1. A\n   https://a.org/\n   about a\n".to_string (), String::new (), Some 0)
+  got = after (&mem (routes ()) (Vec::new ())) "fetch https://a.org/"
+  assert! \-> got.0.contains "Readable text." \-> "{got.0}"
+  assert_eq! \-> got.2 \-> Some 0
+  missing = after (&mem (Vec::new ()) (Vec::new ())) "fetch https://nowhere.example/"
+  assert_eq! \-> missing \-> (String::new (), "https://nowhere.example/: no route to https://nowhere.example/\n".to_string (), Some 1)
+
+test "mcp answers each line, skips notifications, and ends with stdin"
+  lines = [
+    "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}}".to_string (),
+    "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}".to_string (),
+    "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}}".to_string (),
+  ].to_vec ()
+  m      = mem (Vec::new ()) lines
+  served = after (&m) "mcp"
+  out    = served.0.lines ().collect () : Vec &str
+  assert_eq! \-> out.len () \-> 2
+  assert_eq! \-> out[0] \-> "{{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{{}}}}"
+  assert! \-> out[1].contains "\"name\":\"fetch\"" \-> "{out[1]}"
+  assert_eq! \-> served.2 \-> Some 0

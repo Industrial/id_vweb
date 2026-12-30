@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en" data-color-mode="auto">
+<head>
+  <meta charset="utf-8">
+  <title>GitHub - example/tinyhttp: A tiny HTTP server for tests</title>
+  <meta name="description" content="A tiny HTTP server for tests. Contribute to example/tinyhttp development by creating an account on GitHub.">
+  <link rel="stylesheet" href="https://github.githubassets.com/assets/github.css">
+  <script type="application/json" data-target="react-app.embeddedData">{"payload":{"repo":"tinyhttp"}}</script>
+</head>
+<body class="logged-out env-production page-responsive">
+  <div class="position-relative js-header-wrapper">
+    <a href="#start-of-content" class="show-on-focus">Skip to content</a>
+    <header class="Header-old header-logged-out" role="banner">
+      <a href="https://github.com/" aria-label="Homepage"><svg height="32" viewBox="0 0 16 16"><path d="M8 0"></path></svg></a>
+      <nav aria-label="Global"><ul><li><button>Product</button></li><li><button>Solutions</button></li><li><a href="/pricing">Pricing</a></li></ul></nav>
+      <a href="/login">Sign in</a> <a href="/signup">Sign up</a>
+    </header>
+  </div>
+  <div id="start-of-content"></div>
+  <main id="js-repo-pjax-container">
+    <div id="repository-container-header">
+      <div class="d-flex"><strong><a href="/example/tinyhttp">tinyhttp</a></strong> <span class="Label">Public</span></div>
+      <ul class="pagehead-actions"><li><a href="/login?return_to=%2Fexample%2Ftinyhttp">Notifications</a></li><li><a href="/login">Fork 12</a></li><li><a href="/login">Star 340</a></li></ul>
+      <nav aria-label="Repository" class="UnderlineNav"><ul><li><a href="/example/tinyhttp">Code</a></li><li><a href="/example/tinyhttp/issues">Issues 4</a></li><li><a href="/example/tinyhttp/pulls">Pull requests 1</a></li></ul></nav>
+    </div>
+    <div class="repository-content">
+      <div class="file-navigation"><button>main</button> <a href="/example/tinyhttp/branches">3 Branches</a> <a href="/example/tinyhttp/tags">9 Tags</a></div>
+      <div class="Box"><table><tr><td><a href="/example/tinyhttp/tree/main/src">src</a></td><td>serve HEAD requests</td><td>3 days ago</td></tr><tr><td><a href="/example/tinyhttp/blob/main/README.md">README.md</a></td><td>docs: the TLS section</td><td>last week</td></tr></table></div>
+      <div id="readme" class="Box md js-code-block-container">
+        <div class="Box-header"><h2 class="Box-title">README</h2></div>
+        <div class="Box-body px-5 pb-5">
+          <article class="markdown-body entry-content container-lg" itemprop="text">
+            <div class="markdown-heading"><h1 class="heading-element">tinyhttp</h1><a id="user-content-tinyhttp" class="anchor" href="#tinyhttp"><svg class="octicon"><path d="m7"></path></svg></a></div>
+            <p><a href="https://ci.example.org/tinyhttp"><img src="https://camo.githubusercontent.com/badge.svg" alt="CI"></a></p>
+            <p>A tiny HTTP/1.1 server for tests: start it, point your client at it, assert on what it saw.
+            No async runtime, no dependencies beyond <code>std</code>.</p>
+            <div class="markdown-heading"><h2 class="heading-element">Install</h2></div>
+            <div class="highlight highlight-source-shell"><pre>cargo add --dev tinyhttp</pre></div>
+            <div class="markdown-heading"><h2 class="heading-element">Use</h2></div>
+            <div class="highlight highlight-source-rust"><pre><span class="pl-k">let</span> server = tinyhttp::Server::start([(<span class="pl-s">"/health"</span>, <span class="pl-c1">200</span>, <span class="pl-s">"ok"</span>)]);
+<span class="pl-k">let</span> body = ureq::get(&amp;server.url(<span class="pl-s">"/health"</span>)).call()?.into_string()?;
+<span class="pl-en">assert_eq!</span>(body, <span class="pl-s">"ok"</span>);
+<span class="pl-en">assert_eq!</span>(server.requests().len(), <span class="pl-c1">1</span>);</pre></div>
+            <div class="markdown-heading"><h2 class="heading-element">Features</h2></div>
+            <ul>
+              <li>Canned responses by path, or a closure per request</li>
+              <li>Every request kept: method, path, headers, body</li>
+              <li>Optional TLS with a self-signed certificate (<code>--features tls</code>)</li>
+            </ul>
+            <div class="markdown-heading"><h2 class="heading-element">License</h2></div>
+            <p>MIT or Apache-2.0, at your option.</p>
+          </article>
+        </div>
+      </div>
+    </div>
+    <div class="Layout-sidebar"><h2>About</h2><p>A tiny HTTP server for tests</p><h3>Languages</h3><ul><li>Rust 98.1%</li><li>Shell 1.9%</li></ul></div>
+  </main>
+  <footer class="footer" role="contentinfo"><ul><li>© 2026 GitHub, Inc.</li><li><a href="/site/terms">Terms</a></li><li><a href="/site/privacy">Privacy</a></li></ul></footer>
+</body>
+</html>

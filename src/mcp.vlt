@@ -1,0 +1,199 @@
+-- The MCP wire over stdio: JSON-RPC 2.0, one message per line (as vctx speaks
+-- it). `respond` takes one incoming line to the line to answer with, if any:
+-- `initialize`, `ping`, `tools/list` and `tools/call` are answered,
+-- notifications get no answer, anything else is "method not found".
+--
+-- Tool results are plain text content, so an agent reads the page as it is.
+
+import id_effect::{Effect, Never, succeed}
+import serde_json::{Map, Value}
+
+import crate::cli::{DEFAULT_LIMIT, DEFAULT_MAX_TOKENS, Fetching, MAX_LIMIT, MAX_TOKENS, Searching, number}
+import crate::ports::AppEnv
+import crate::tools::{Answer, Settings, Tool, run}
+
+-- The protocol version answered when the client does not name one.
+pub const PROTOCOL : &str = "2025-06-18"
+
+-- A request line longer than this is refused unread.
+pub const MAX_MESSAGE_BYTES : usize = 1048576
+
+pub const INSTRUCTIONS : &str = "vweb is the default for the web: search (SearXNG: title, URL and a one-line snippet per hit, deduplicated) and fetch (a page's main content as Markdown, secret-looking strings redacted, cached with revalidation; past max_tokens the rest is saved to a file whose path is given). WebSearch, WebFetch, mcp__fetch__fetch and mcp__searxng__* are retired in favour of these."
+
+pub const TOOLS : &str = r#"[{"name":"search","description":"Search the web (SearXNG). One block per hit: number and title, URL, one-line snippet; one hit per page.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"What to search for"},"limit":{"type":"integer","minimum":1,"maximum":50,"description":"Hits to return (default 10)"}},"required":["query"]}},{"name":"fetch","description":"Fetch a URL: the page's main content as Markdown (readability), secrets redacted. Over max_tokens, the head is returned and the whole text saved to a file whose path is given.","inputSchema":{"type":"object","properties":{"url":{"type":"string","description":"An http(s) URL"},"max_tokens":{"type":"integer","minimum":1,"description":"Most tokens returned inline (default 6000)"},"selector":{"type":"string","description":"A CSS selector: only what it matches, instead of the readable content"}},"required":["url"]}}]"#
+
+pair : &str -> Value -> (String, Value)
+pair k v = (k.to_string (), v)
+
+object_of : Vec (String, Value) -> Value
+object_of pairs = Value::Object (pairs.into_iter ().collect () : Map String Value)
+
+reply : Value -> Value -> String
+reply id result = (object_of $ [pair "jsonrpc" (Value::from "2.0"), pair "id" id, pair "result" result].to_vec ()).to_string ()
+
+failure : Value -> i64 -> String -> String
+failure id code message =
+  err = object_of $ [pair "code" (Value::from code), pair "message" $ Value::from message].to_vec ()
+  (object_of $ [pair "jsonrpc" (Value::from "2.0"), pair "id" id, pair "error" err].to_vec ()).to_string ()
+
+-- The answer to `initialize`: the client's protocol version echoed, the tools capability.
+initialized : &Value -> Value
+initialized params =
+  version = (((params.get "protocolVersion").and_then (\v -> v.as_str ())).unwrap_or PROTOCOL).to_string ()
+  info    = object_of $ [pair "name" (Value::from "vweb"), pair "version" $ Value::from $ env! \-> "CARGO_PKG_VERSION"].to_vec ()
+  tools   = object_of $ [pair "listChanged" (Value::Bool false)].to_vec ()
+  caps    = object_of $ [pair "tools" tools].to_vec ()
+  object_of $ [pair "protocolVersion" (Value::from version), pair "capabilities" caps, pair "serverInfo" info, pair "instructions" $ Value::from INSTRUCTIONS].to_vec ()
+
+pub definitions : Value
+definitions = (serde_json::from_str TOOLS : Result Value serde_json::Error).unwrap_or (Value::Null)
+
+-- A string argument, if given.
+text_arg : &Value -> &str -> Option String
+text_arg args k = ((args.get k).and_then (\v -> v.as_str ())).map (\s -> s.to_string ())
+
+-- A number argument (the CLI's bounds), or the default.
+number_arg : &Value -> &str -> usize -> usize -> Result usize String
+number_arg args k max default =
+  | args.get k is Some v && !(v.is_null ()) = number (&(v.to_string ()).trim_matches '"') k max
+  | _                                       = Ok default
+
+-- `tools/call`'s name and arguments to a tool.
+pub tool_of : &Value -> Result Tool String
+tool_of params =
+  name  = ((params.get "name").and_then (\v -> v.as_str ())).unwrap_or ""
+  empty = Value::Object $ Map::new ()
+  args  = (params.get "arguments").unwrap_or (&empty)
+  | name is "search" =
+    query = (text_arg args "query").filter (\q -> !(q.trim ().is_empty ()))
+    | query is Some q = Ok $ Tool::Search (Searching {
+      query = q,
+      limit = (number_arg args "limit" MAX_LIMIT DEFAULT_LIMIT)?,
+    })
+    | _               = Err $ "search needs a query".to_string ()
+  | name is "fetch"  =
+    | text_arg args "url" is Some url = Ok $ Tool::Fetch (Fetching {
+      url,
+      max_tokens = (number_arg args "max_tokens" MAX_TOKENS DEFAULT_MAX_TOKENS)?,
+      selector = text_arg args "selector",
+    })
+    | _                               = Err $ "fetch needs a url".to_string ()
+  | name is ""       = Err $ "tools/call needs a name".to_string ()
+  | _                = Err "no tool named {name}"
+
+-- A tool's answer as MCP text content.
+pub content : Answer -> Value
+content a =
+  text = object_of $ [pair "type" (Value::from "text"), pair "text" $ Value::from a.text].to_vec ()
+  object_of $ [pair "content" (Value::Array $ [text].to_vec ()), pair "isError" $ Value::Bool a.error].to_vec ()
+
+-- Every method but `tools/call`, which is the one with effects.
+answer : Value -> &str -> &Value -> String
+answer id method params =
+  | method is "initialize" = reply id $ initialized params
+  | method is "ping"       = reply id $ Value::Object $ Map::new ()
+  | method is "tools/list" = reply id $ object_of $ [pair "tools" definitions].to_vec ()
+  | _                      = failure id (-32601) "method not found: {method}"
+
+-- A request: its id, method and params; None for a notification or a response.
+pub request_of : &str -> Result (Option (Value, String, Value)) String
+request_of line =
+  msg    = ((serde_json::from_str line : Result Value serde_json::Error).map_err (\e -> "parse error: {e}"))?
+  method = (((msg.get "method").and_then (\m -> m.as_str ())).unwrap_or "").to_string ()
+  params = (msg.get "params").cloned ().unwrap_or (Value::Null)
+  | msg.get "id" is Some id && !(method.is_empty ()) = Ok $ Some (id.clone (), method, params)
+  | _                                                = Ok None
+
+-- One incoming line to the line to send back, if any.
+pub respond : Settings -> String -> Effect (Option String) Never AppEnv
+respond settings line =
+  text = line.trim ()
+  | text.is_empty ()                = succeed None
+  | text.len () > MAX_MESSAGE_BYTES = succeed $ Some $ failure Value::Null (-32600) $ "message too large".to_string ()
+  | _                               = requested settings $ request_of text
+
+requested : Settings -> Result (Option (Value, String, Value)) String -> Effect (Option String) Never AppEnv
+requested settings req =
+  | req is Err why       = succeed $ Some $ failure Value::Null (-32700) why
+  | req is Ok None       = succeed None
+  | req is Ok (Some r)   =
+    (id, method, params) = r
+    | method != "tools/call" = succeed $ Some $ answer id (&method) (&params)
+    | _                     = called settings id $ tool_of &params
+
+called : Settings -> Value -> Result Tool String -> Effect (Option String) Never AppEnv
+called settings id tool =
+  | tool is Err why = succeed $ Some $ failure id (-32602) why
+  | tool is Ok t    = (run settings t).map (move \a -> Some $ reply id $ content a)
+
+@cfg test
+import crate::memory::{mem, ok_at, ran}
+
+@cfg test
+sx : Settings
+sx = Settings {
+  searxng = "http://sx".to_string (),
+}
+
+@cfg test
+said : &str -> Option Value
+said line =
+  pages = [("https://a.org/".to_string (), Ok (ok_at "https://a.org/" "text/plain" "plain text" None))].to_vec ()
+  m     = mem pages (Vec::new ())
+  (ran (&m) (respond sx (line.to_string ()))).map (\out -> (serde_json::from_str (&out)).expect "json")
+
+test "initialize echoes the protocol and offers tools; notifications get no answer"
+  v = (said "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2025-03-26\"}}}}").expect "an answer"
+  assert_eq! \-> v["result"]["protocolVersion"] \-> "2025-03-26"
+  assert_eq! \-> v["result"]["serverInfo"]["name"] \-> "vweb"
+  d = (said "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}}").expect "an answer"
+  assert_eq! \-> d["result"]["protocolVersion"] \-> PROTOCOL
+  assert_eq! \-> said "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}" \-> None
+  assert_eq! \-> said "{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{}}}}" \-> None
+  assert_eq! \-> said "   " \-> None
+
+test "tools/list names the two tools with schemas"
+  v     = (said "{{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"tools/list\"}}").expect "an answer"
+  tools = (v["result"]["tools"].as_array ().expect "tools").clone ()
+  assert_eq! \-> tools.len () \-> 2
+  assert! \-> tools.iter ().all (\t -> t["inputSchema"]["type"] == "object")
+
+test "tools/call: plain text content; a failed fetch is an error result"
+  ok = (said "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"fetch\",\"arguments\":{{\"url\":\"https://a.org/\",\"max_tokens\":100}}}}}}").expect "an answer"
+  assert_eq! \-> ok["result"]["content"][0]["text"] \-> "plain text\n"
+  assert_eq! \-> ok["result"]["isError"] \-> false
+  no = (said "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"fetch\",\"arguments\":{{\"url\":\"https://b.org/\"}}}}}}").expect "an answer"
+  assert_eq! \-> no["result"]["isError"] \-> true
+
+test "the arguments: defaults, bounds and what is missing"
+  args = \text : &str -> (serde_json::from_str text : Result Value serde_json::Error).expect "json"
+  assert_eq! \-> tool_of (&args r#"{"name":"search","arguments":{"query":"q"}}"#) \-> Ok (Tool::Search (Searching {
+    query = "q".to_string (),
+    limit = DEFAULT_LIMIT,
+  }))
+  assert_eq! \-> tool_of (&args r#"{"name":"search","arguments":{"query":"q","limit":"3"}}"#) \-> Ok (Tool::Search (Searching {
+    query = "q".to_string (),
+    limit = 3,
+  }))
+  assert_eq! \-> tool_of (&args r#"{"name":"fetch","arguments":{"url":"u","selector":"main","max_tokens":null}}"#) \-> Ok (Tool::Fetch (Fetching {
+    url = "u".to_string (),
+    max_tokens = DEFAULT_MAX_TOKENS,
+    selector = Some ("main".to_string ()),
+  }))
+  assert_eq! \-> tool_of (&args r#"{"name":"search","arguments":{"query":"q","limit":0}}"#) \-> Err ("limit takes a number from 1 to 50, not 0".to_string ())
+  assert_eq! \-> tool_of (&args r#"{"name":"search","arguments":{"query":" "}}"#) \-> Err ("search needs a query".to_string ())
+  assert_eq! \-> tool_of (&args r#"{"name":"fetch"}"#) \-> Err ("fetch needs a url".to_string ())
+  assert_eq! \-> tool_of (&args r#"{"arguments":{}}"#) \-> Err ("tools/call needs a name".to_string ())
+  assert_eq! \-> tool_of (&args r#"{"name":"browse"}"#) \-> Err ("no tool named browse".to_string ())
+
+test "bad input: a parse error, an unknown method, bad arguments, a ping"
+  e1 = (said "{{nope").expect "an answer"
+  assert_eq! \-> e1["error"]["code"] \-> -32700
+  e2 = (said "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/list\"}}").expect "an answer"
+  assert_eq! \-> e2["error"]["code"] \-> -32601
+  e3 = (said "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{}}}}").expect "an answer"
+  assert_eq! \-> e3["error"]["code"] \-> -32602
+  big = (said (&("x".repeat (MAX_MESSAGE_BYTES + 1)))).expect "an answer"
+  assert_eq! \-> big["error"]["code"] \-> -32600
+  pong = (said "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ping\"}}").expect "an answer"
+  assert_eq! \-> pong["result"] \-> Value::Object $ Map::new ()
