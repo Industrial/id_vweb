@@ -1,13 +1,42 @@
 # id_vweb
 
+`vweb`: web search and fetch for agents, as an MCP server on stdio or from a
+shell. It replaces Claude Code's WebSearch/WebFetch and the `fetch` and
+`searxng` MCP servers on the default agent path. Output is written for an LLM
+reader: short, structured, nothing repeated.
 
 ## Use
 
 ```sh
-vweb            # hello, world
-vweb ada        # hello, ada
-vweb --version
+vweb search QUERY... [--limit N]                     # SearXNG hits: title, URL, one-line snippet
+vweb fetch URL [--max-tokens N] [--selector CSS]     # the page's main content as Markdown
+vweb mcp                                             # both, as MCP tools `search` and `fetch`
+vweb --version | --help
 ```
+
+- **search** asks the SearXNG JSON API (`VWEB_SEARXNG`, default
+  `http://localhost:4001`) and prints one block per hit, one hit per page
+  (scheme, `www.`, fragment and trailing slash ignored).
+- **fetch** does one HTTP GET (30 s, 5 redirects, 10 MB at most), extracts the
+  main content readability-style ([dom_smoothie](https://crates.io/crates/dom_smoothie);
+  the page's `<main>` when readability drops much of it), and converts it to
+  Markdown without images, forms, scripts or text hidden from readers.
+  `--selector` returns only what a CSS selector matches. Text bodies (plain,
+  JSON, Markdown…) come back as they are; PDFs are not extracted yet.
+- **Redaction**: secret-looking strings (gitleaks' default rules: provider
+  tokens, private keys, JWTs, a high-entropy `key = value`) become
+  `[REDACTED:<rule>]`, in the body and in the Markdown, before anything is
+  returned; the count is noted under the page.
+- **Cache**: `$XDG_CACHE_HOME/vweb` (else `~/.cache/vweb`), private. A copy
+  younger than 15 minutes answers alone; an older one is revalidated with
+  `If-None-Match` / `If-Modified-Since`; if the server cannot be reached, the
+  stored copy is served and marked stale.
+- **Budget**: past `--max-tokens` (default 6000; 4 characters a token) the head
+  is printed, cut at a line, and the whole text is written to
+  `$XDG_CACHE_HOME/vweb/spill/<key>.md`, whose path is printed.
+
+Notes come last, on one line: `[vweb: …]`. An error goes to stderr with exit 1
+(an `isError` result over MCP); a bad command line exits 2.
 
 With Nix: `nix run github:Industrial/id_vweb`. With cargo: `cargo install id_vweb`.
 
@@ -19,6 +48,11 @@ devenv shell -- check-nix   # alejandra, nix flake check
 devenv shell -- coverage    # cargo llvm-cov, then id_vcov check against coverage.toml
 devenv test                 # check and check-nix: the CI gate
 ```
+
+The tests need no network: the program runs on in-memory capabilities
+(`src/memory.vlt`), HTTP is tested against a loopback server, and extraction
+against the fixture pages in `tests/fixtures` (expected Markdown in
+`tests/golden`; `VWEB_BLESS=1` rewrites it).
 
 ## License
 
