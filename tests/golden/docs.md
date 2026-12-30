@@ -1,6 +1,6 @@
 # Struct Retry
 
-[Source](../src/backoffkit/policy.rs.html#12-40)
+[Source](https://docs.example.org/backoffkit/src/backoffkit/policy.rs.html#12-40)
 
 ```
 pub struct Retry { /* private fields */ }
@@ -21,7 +21,7 @@ assert_eq!(policy.delay(10), Duration::from_secs(5));
 
 ## Implementations
 
-### impl [Retry](struct.Retry.html)
+### impl [Retry](https://docs.example.org/backoffkit/policy/struct.Retry.html)
 
 #### pub fn new(base: Duration, max: Duration) -> Self
 
