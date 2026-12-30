@@ -9,7 +9,7 @@ reader: short, structured, nothing repeated.
 
 ```sh
 vweb search QUERY... [--limit N]                     # SearXNG hits: title, URL, one-line snippet
-vweb fetch URL [--max-tokens N] [--selector CSS] [--pages N-M]  # the main content as Markdown
+vweb fetch URL [--max-tokens N] [--selector CSS] [--pages N-M] [--focus Q]  # the main content as Markdown
 vweb mcp                                             # both, as MCP tools `search` and `fetch`
 vweb --version | --help
 ```
@@ -45,6 +45,13 @@ vweb --version | --help
   younger than 15 minutes answers alone; an older one is revalidated with
   `If-None-Match` / `If-Modified-Since`; if the server cannot be reached, the
   stored copy is served and marked stale.
+- **Focus**: `--focus "the question"` (MCP `focus`) keeps only the blocks
+  (paragraphs, lists, code, under their headings) that answer it: the
+  question's words, stop words and endings dropped, score each block (a word
+  in few blocks weighs more; a heading below the title counts); the page's
+  lead block comes first, then the best blocks, in page order, within
+  `--max-tokens` (400 by default with a focus). No model: the same question
+  gives the same answer. The whole text is spilled, its path in the note.
 - **Budget**: past `--max-tokens` (default 6000; 4 characters a token) the head
   is printed, cut at a line, and the whole text is written to
   `$XDG_CACHE_HOME/vweb/spill/<key>.md`, whose path is printed.

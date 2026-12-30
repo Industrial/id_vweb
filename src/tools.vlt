@@ -14,6 +14,7 @@ import crate::budget::{head, tokens}
 import crate::cache::{Entry, Plan, Request, Response, body_bytes, from_json, key, plan, settle, to_json}
 import crate::cli::{Fetching, Searching}
 import crate::extract::{Page, fragment, is_pdf, page}
+import crate::focus::{Focused, focused}
 import crate::pdf::pdf_page
 import crate::ports::{AppEnv, Http, Store, Time}
 import crate::redact::{redacted, unescaped}
@@ -238,6 +239,13 @@ finished text notes =
   | notes.is_empty () = "{body}\n"
   | _                 = "{body}\n\n[vweb: {notes.join "; "}]\n"
 
+-- What is said about a focus: what it kept, and where the rest is.
+pub focus_note : &Focused -> usize -> Result String String -> String
+focus_note x total saved =
+  kept = "focus kept {x.kept} of {x.total} sections ({tokens (&x.text)} of {total} tokens)"
+  | saved is Ok path = "{kept}; all of it: {path}"
+  | saved is Err why = "{kept}; the rest could not be saved: {why}"
+
 -- What is said about the part that did not fit.
 pub cut_note : usize -> usize -> Result String String -> String
 cut_note kept total saved =
@@ -277,12 +285,20 @@ delivered f p notes in_body landed =
 
   | secrets > 0 = notes.push "{secrets} secret(s) redacted"
 
-  | total <= f.max_tokens = succeed $ done $ finished (&text) (&notes)
-  | _                     =
-    part  = (head (&text) f.max_tokens).to_string ()
-    kept  = tokens (&part)
-    range = f.pages.map_or (String::new ()) (\p -> " pages {p.first}-{p.last.unwrap_or 0}")
-    file  = "{key (&"{f.url} {f.selector.clone ().unwrap_or_default ()}{range}")}.md"
+  picked    = ((f.focus.as_ref ()).and_then (\q -> focused (&text) q f.max_tokens)).filter (\x -> x.kept > 0)
+  | f.focus.is_some () && picked.is_none () = notes.push $ "focus matched nothing".to_string ()
+
+  range = f.pages.map_or (String::new ()) (\p -> " pages {p.first}-{p.last.unwrap_or 0}")
+  file  = "{key (&"{f.url} {f.selector.clone ().unwrap_or_default ()}{range}")}.md"
+  | picked is Some x && tokens (&x.text) < total =
+    (spill file text).map (move \saved ->
+      mut all = notes
+      all.push (focus_note (&x) total saved)
+      done $ finished (&x.text) (&all))
+  | total <= f.max_tokens                         = succeed $ done $ finished (&text) (&notes)
+  | _                                             =
+    part = (head (&text) f.max_tokens).to_string ()
+    kept = tokens (&part)
     (spill file text).map (move \saved ->
       mut all = notes
       all.push (cut_note kept total saved)
@@ -304,6 +320,7 @@ fetching url max = Fetching {
   max_tokens = max,
   selector = None,
   pages = None,
+  focus = None,
 }
 
 @cfg test
@@ -519,3 +536,26 @@ test "fetch: a GitHub issue and pull request with every comment; the HTML when t
     ...fetching "https://github.com/o/r/issues/3" 1000
   }
   assert! \-> (ran (&m) (fetch s)).text.contains "## Part" \-> "a selector reads the HTML"
+
+test "fetch: a focus keeps the sections that answer it, the rest spilled"
+  html = "<html><head><title>Guide</title></head><body><main><h2>Install</h2><p>Run the installer and wait for it.</p><h2>Features</h2><p>The default features are rustls and gzip.</p><h2>History</h2><p>Started in 2018 by a small team of people.</p></main></body></html>"
+  m = mem ([("https://g.org/".to_string (), Ok (ok_at "https://g.org/" "text/html" html None))].to_vec ()) (Vec::new ())
+  ask = \q : &str -> Fetching {
+    focus = Some (q.to_string ()),
+    ...fetching "https://g.org/" 500
+  }
+  a = ran (&m) $ fetch $ ask "which default features?"
+  path = "/spill/{key "https://g.org/ "}.md"
+  want = "# Guide\n\n## Features\n\nThe default features are rustls and gzip.\n\n[vweb: focus kept 1 of 3 sections (16 of 42 tokens); all of it: {path}]\n"
+  assert_eq! \-> a.text \-> want
+  none = ran (&m) $ fetch $ ask "zebra"
+  assert! \-> none.text.ends_with "[vweb: focus matched nothing]\n" && none.text.contains "Install" \-> "{none.text}"
+  broken = Mem {
+    shelf = crate::memory::Shelf {
+      broken = true,
+      ...m.shelf.clone ()
+    },
+    ...m.clone ()
+  }
+  b = ran (&broken) $ fetch $ ask "default features"
+  assert! \-> b.text.ends_with "the rest could not be saved: disk full]\n" \-> "{b.text}"
