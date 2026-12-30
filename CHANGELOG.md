@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 - 2026-12-30
 
 - fetch: PDF text, by page (`--pages`).
 - fetch: crates.io crates and GitHub issues and pull requests through their APIs, every comment included.
