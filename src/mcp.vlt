@@ -19,9 +19,9 @@ pub const PROTOCOL : &str = "2025-06-18"
 -- A request line longer than this is refused unread.
 pub const MAX_MESSAGE_BYTES : usize = 1048576
 
-pub const INSTRUCTIONS : &str = "vweb is the default for the web: search (SearXNG: title, URL and a one-line snippet per hit, deduplicated) and fetch (a page's main content as Markdown, a PDF's text, crates.io crates and GitHub issues/PRs with every comment via their APIs; secret-looking strings redacted, cached with revalidation; past max_tokens the rest is saved to a file whose path is given). For a narrow question pass fetch's focus (the question): only the sections that answer it come back, about 400 tokens. WebSearch, WebFetch, mcp__fetch__fetch and mcp__searxng__* are retired in favour of these."
+pub const INSTRUCTIONS : &str = "Use instead of WebSearch/WebFetch. For a narrow question, pass fetch focus=<the question>."
 
-pub const TOOLS : &str = r#"[{"name":"search","description":"Search the web (SearXNG). One block per hit: number and title, URL, one-line snippet; one hit per page.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"What to search for"},"limit":{"type":"integer","minimum":1,"maximum":50,"description":"Hits to return (default 10)"}},"required":["query"]}},{"name":"fetch","description":"Fetch a URL: the page's main content as Markdown (readability), a PDF's text, a crates.io crate or a GitHub issue/PR (body and every comment) through its API; secrets redacted. Over max_tokens, the head is returned and the whole text saved to a file whose path is given.","inputSchema":{"type":"object","properties":{"url":{"type":"string","description":"An http(s) URL"},"max_tokens":{"type":"integer","minimum":1,"description":"Most tokens returned inline (default 6000)"},"selector":{"type":"string","description":"A CSS selector: only what it matches, instead of the readable content"},"pages":{"type":"string","description":"A PDF's pages: N, N-M or N- (default all)"},"focus":{"type":"string","description":"The question, or its key terms: only the sections that answer it, under their headings (default max_tokens 400); the whole text is saved to a file"}},"required":["url"]}}]"#
+pub const TOOLS : &str = r#"[{"name":"search","description":"Web search: title, URL, snippet per hit.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","description":"1-50, default 10"}},"required":["query"]}},{"name":"fetch","description":"A URL as Markdown; also PDFs, crates.io, GitHub issues/PRs. The rest past max_tokens goes to a file.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"focus":{"type":"string","description":"The question: only the sections answering it"},"max_tokens":{"type":"integer","description":"Default 6000; 400 with focus"},"pages":{"type":"string","description":"PDF pages: N, N-M, N-"},"selector":{"type":"string","description":"CSS selector"}},"required":["url"]}}]"#
 
 pair : &str -> Value -> (String, Value)
 pair k v = (k.to_string (), v)
@@ -233,3 +233,9 @@ test "fetch's focus argument, and its default budget"
     pages = None,
     focus = Some ("tls default".to_string ()),
   }))
+
+test "the tool definitions stay short and still name every argument"
+  props = \i : usize -> (((definitions[i]["inputSchema"]["properties"].as_object ()).expect "properties").keys ().cloned ()).collect () : Vec String
+  assert_eq! \-> props 0 \-> (["limit", "query"].map (\s -> s.to_string ())).to_vec ()
+  assert_eq! \-> props 1 \-> (["focus", "max_tokens", "pages", "selector", "url"].map (\s -> s.to_string ())).to_vec ()
+  assert! \-> INSTRUCTIONS.len () + TOOLS.len () < 900
