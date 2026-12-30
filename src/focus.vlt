@@ -1,0 +1,247 @@
+-- Only the parts of a page that answer a question (pure, no model): the
+-- question's key terms, the Markdown cut into blocks (paragraphs, lists,
+-- fenced code, headings), each block scored by the terms it holds (a term
+-- found in few blocks weighs more), and the best blocks kept, in page order,
+-- under their headings, within a token budget.
+
+import std::collections::HashSet
+
+import crate::budget::tokens
+
+-- Words that say nothing about what is asked.
+pub const STOP : &str = "the and or of to in on for with what which who whom whose when where why how is are was were be been being do does did this that these those its from by as at about into than then there their they them can could should would will may might must not yes give list tell show please all any each every page post say says get gets use used using does doing done also more most some such only own same very just has have had our your you we his her she him out over under after before between both while because through"
+
+-- A block is kept when its score is at least 1/FLOOR of the best one.
+pub const FLOOR : usize = 10
+
+-- The terms of a question: its words, lowercased, minus stop words and words
+-- under three letters (two when there is a digit), each without its ending.
+pub terms : &str -> Vec String
+terms focus =
+  stop    = STOP.split_whitespace ().collect () : HashSet &str
+  mut out = Vec::new ()
+  mut it  = focus.split (\c : char -> !(c.is_alphanumeric ()))
+  loop
+    Some raw = it.next () else break
+    w     = raw.to_lowercase ()
+    long  = w.chars ().count () >= 3 || (w.chars ().count () == 2 && w.chars ().any (\c -> c.is_ascii_digit ()))
+    stem  = stemmed (&w)
+    | long && !(stop.contains (w.as_str ())) && !(out.contains (&stem)) = out.push stem
+  out
+
+-- A word without its ending (-ing, -ers, -er, -ed, -es, -s), so that it
+-- matches its other forms as a substring.
+pub stemmed : &str -> String
+stemmed w =
+  ending = ["ing", "ers", "er", "ed", "es", "s"].iter ().find (\s -> w.ends_with (**s) && !(w.ends_with "ss") && w.len () >= s.len () + (keep_for s))
+  | ending is Some s = ((w.get (0..w.len () - s.len ())).unwrap_or w).to_string ()
+  | _                = w.to_string ()
+
+-- Letters that must be left: three before an -s, four before the rest.
+keep_for : &str -> usize
+keep_for ending =
+  | ending == "s" = 3
+  | _             = 4
+
+-- A Markdown block: a heading (its level, 1 to 6) or a body block (0).
+@derive Debug Clone PartialEq Eq
+pub data Block
+  pub level usize
+  pub text  String
+
+-- A heading line's level, or 0.
+pub heading_level : &str -> usize
+heading_level line =
+  hashes = (line.chars ().take_while (\c -> *c == '#')).count ()
+  | hashes.wrapping_sub 1 < 6 && (line.get (hashes..hashes + 1)) == Some " " = hashes
+  | _                                                                         = 0
+
+flush : &mut Vec Block -> &mut String -> ()
+flush out cur =
+  | !(cur.trim ().is_empty ()) = out.push (Block {
+    level = 0,
+    text = cur.trim_end ().to_string (),
+  })
+
+  cur.clear ()
+  ()
+
+-- The text cut at blank lines (not inside fenced code) and at headings.
+pub blocks : &str -> Vec Block
+blocks text =
+  mut out   = Vec::new ()
+  mut cur   = String::new ()
+  mut fence = false
+  mut it    = text.lines ()
+  loop
+    Some line = it.next () else break
+    level = heading_level line
+    | line.trim_start ().starts_with "```" =
+      fence := !fence
+      cur.push_str line
+      cur.push '\n'
+    | !fence && line.trim ().is_empty ()  = flush (&mut out) (&mut cur)
+    | !fence && level > 0                 =
+      flush (&mut out) (&mut cur)
+      out.push (Block {
+        level,
+        text = line.to_string (),
+      })
+    | _                                   =
+      cur.push_str line
+      cur.push '\n'
+  flush (&mut out) (&mut cur)
+  out
+
+-- Each block's headings, outermost first.
+parents_of : &[Block] -> Vec (Vec usize)
+parents_of bs =
+  mut out   = Vec::new ()
+  mut stack = Vec::new () : Vec usize
+  mut it    = bs.iter ().enumerate ()
+  loop
+    Some (i, b) = it.next () else break
+    | b.level > 0 =
+      stack.retain (\h -> bs[*h].level < b.level)
+      out.push (stack.clone ())
+      stack.push i
+    | _           = out.push (stack.clone ())
+  out
+
+-- Each body block's score: the weights of the terms it holds (twice) and its
+-- headings below the title hold (once), a term weighing more the fewer blocks hold it, times
+-- how many of the terms it answers.
+scores : &[String] -> &[Block] -> &[Vec usize] -> Vec usize
+scores ts bs parents =
+  lower  = (bs.iter ().map (\b -> b.text.to_lowercase ())).collect () : Vec String
+  body   = (bs.iter ().filter (\b -> b.level == 0)).count ()
+  df     = (ts.iter ().map (\t -> ((lower.iter ().zip (bs.iter ())).filter (\p -> p.1.level == 0 && p.0.contains (t.as_str ()))).count ())).collect () : Vec usize
+  weight = (df.iter ().map (\d -> (body * 10) / ((*d).max 1))).collect () : Vec usize
+  -- The page's title (a level-1 heading) names the subject, which every block shares.
+  heads  = (parents.iter ().map (\ps -> ((((ps.iter ().filter (\h -> bs[**h].level > 1)).map (\h -> lower[*h].clone ()))).collect () : Vec String).join " ")).collect () : Vec String
+  (((lower.iter ().zip (heads.iter ())).zip (bs.iter ())).map (\p -> block_score ts (&weight) (p.0).0 (p.0).1 p.1.level)).collect ()
+
+block_score : &[String] -> &[usize] -> &str -> &str -> usize -> usize
+block_score ts weight lower heads level =
+  | level > 0 = 0
+  | _         =
+    own  = (((ts.iter ().zip (weight.iter ())).filter (\p -> lower.contains (p.0.as_str ()))).map (\p -> *p.1)).sum () : usize
+    head = (((ts.iter ().zip (weight.iter ())).filter (\p -> heads.contains (p.0.as_str ()))).map (\p -> *p.1)).sum () : usize
+    hits = (ts.iter ().filter (\t -> lower.contains (t.as_str ()) || heads.contains (t.as_str ()))).count ()
+    (own * 2 + head) * hits
+
+-- The lines of a block that hold a term, for a block too big to keep whole.
+matching_lines : &str -> &[String] -> String
+matching_lines text ts =
+  kept = (text.lines ().filter (\l -> ts.iter ().any (\t -> l.to_lowercase ().contains (t.as_str ())))).collect () : Vec &str
+  kept.join "\n"
+
+-- What was kept: the text, the body blocks kept and all of them.
+@derive Debug Clone PartialEq Eq
+pub data Focused
+  pub text  String
+  pub kept  usize
+  pub total usize
+
+-- The blocks of `text` that answer `focus`, within `budget` tokens, under
+-- their headings and in page order; the lead block, when it holds a term,
+-- comes first; a kept block that ends with `:` brings the block it
+-- introduces. None when no block holds a term.
+pub focused : &str -> &str -> usize -> Option Focused
+focused text focus budget =
+  ts      = terms focus
+  bs      = blocks text
+  parents = parents_of (&bs)
+  score   = scores (&ts) (&bs) (&parents)
+  best    = (score.iter ().max ()).copied ().unwrap_or 0
+  | best == 0 = return None
+
+  lead      = (0..bs.len ()).find (\i -> bs[*i].level == 0)
+  mut order = ((0..bs.len ()).filter (\i -> score[*i] > 0 && (score[*i] * FLOOR >= best || Some (*i) == lead))).collect () : Vec usize
+  -- The lead (the first body block: a summary, an abstract, the facts) goes first.
+  order.sort_by_key (\i -> (Some (*i) != lead, std::cmp::Reverse (score[*i]), *i))
+  mut shown = (bs.iter ().map (\_ -> None)).collect () : Vec (Option String)
+  mut used  = 0
+  mut it    = order.iter ()
+  loop
+    Some i = it.next () else break
+    heads = ((parents[*i].iter ().filter (\h -> shown[**h].is_none ())).map (\h -> tokens (&bs[*h].text) + 1)).sum () : usize
+    whole = bs[*i].text.clone ()
+    lines = matching_lines (&whole) (&ts)
+    fits  = \t : &str -> used + heads + tokens t < budget
+    pick  =
+      | shown[*i].is_some () = None
+      | fits (&whole)        = Some whole.clone ()
+      | fits (&lines)        = Some lines
+      | _                    = None
+    | pick is Some t =
+      used := used + heads + tokens (&t) + 1
+      shown[*i] := Some t
+      mut hs = parents[*i].iter ()
+      loop
+        Some h = hs.next () else break
+        | shown[*h].is_none () = shown[*h] := Some (bs[*h].text.clone ())
+      next = *i + 1
+      | whole.trim_end ().ends_with ':' && next < bs.len () && bs[next].level == 0 && shown[next].is_none () && used + tokens (&bs[next].text) < budget =
+        used := used + tokens (&bs[next].text) + 1
+        shown[next] := Some (bs[next].text.clone ())
+  kept  = ((shown.iter ().zip (bs.iter ())).filter (\p -> p.0.is_some () && p.1.level == 0)).count ()
+  total = (bs.iter ().filter (\b -> b.level == 0)).count ()
+  parts = (shown.into_iter ().flatten ()).collect () : Vec String
+  Some (Focused {
+    text = "{parts.join "\n\n"}\n",
+    kept,
+    total,
+  })
+
+@cfg test
+const DOC : &str = "# Title\n\nIntro about the crate.\n\n## Features\n\nThe default features are:\n\n- rustls: TLS\n- gzip: compression\n\n## Other\n\nUnrelated text here.\n\n```\ncode with\n\nblank line and rustls\n```\n\n### Deep\n\nNothing.\n"
+
+test "terms: the question's words that matter"
+  assert_eq! \-> terms "What are ureq's cargo features and the default TLS?" \-> (["ureq", "cargo", "featur", "default", "tls"].map (\s -> s.to_string ())).to_vec ()
+  assert_eq! \-> terms "BLEU on WMT 2014, an EN-DE score" \-> (["bleu", "wmt", "2014", "score"].map (\s -> s.to_string ())).to_vec ()
+  assert_eq! \-> terms "class pass glass" \-> (["class", "pass", "glass"].map (\s -> s.to_string ())).to_vec ()
+
+test "blocks: paragraphs, headings, and fenced code kept whole"
+  bs = blocks DOC
+  assert_eq! \-> bs[0] \-> Block {
+    level = 1,
+    text = "# Title".to_string (),
+  }
+  assert_eq! \-> (bs.iter ().filter (\b -> b.level > 0)).count () \-> 4
+  assert! \-> bs.iter ().any (\b -> b.text == "```\ncode with\n\nblank line and rustls\n```") \-> "{bs.len ()}"
+  assert_eq! \-> heading_level "#nope" \-> 0
+  assert_eq! \-> heading_level "####### seven" \-> 0
+
+test "focused: the matching blocks under their headings, with what they introduce"
+  got = (focused DOC "which default features" 100).expect "a match"
+  assert_eq! \-> got.text \-> "# Title\n\n## Features\n\nThe default features are:\n\n- rustls: TLS\n- gzip: compression\n"
+  assert_eq! \-> got.kept \-> 2
+  assert_eq! \-> got.total \-> 6
+  assert_eq! \-> focused DOC "zebra" 100 \-> None
+  assert_eq! \-> focused DOC "the of" 100 \-> None
+
+test "focused: a block too big is cut to its matching lines; the budget holds"
+  big  = "# T\n\nalpha one\nbeta two\nalpha three\ngamma four gamma four gamma four\n\nother alpha\n"
+  got  = (focused big "alpha" 13).expect "a match"
+  assert_eq! \-> got.text \-> "# T\n\nalpha one\nalpha three\n\nother alpha\n"
+  tiny = (focused big "alpha" 6).expect "a match"
+  assert_eq! \-> tiny.kept \-> 1
+  none = (focused big "alpha" 1).expect "a match"
+  assert_eq! \-> none.kept \-> 0
+  rare = (focused "# A\n\nintro\n\n# B\n\nrustls here\n\n# C\n\nrustls and gzip\n" "gzip rustls" 8).expect "a match"
+  assert_eq! \-> rare.text \-> "# C\n\nrustls and gzip\n"
+
+test "words lose their endings, but keep enough letters"
+  got = (["features", "faster", "tips", "packaged", "string", "class", "classes", "user", "need"].iter ().map (\w -> stemmed w)).collect () : Vec String
+  assert_eq! \-> got \-> (["featur", "fast", "tip", "packag", "string", "class", "class", "user", "need"].map (\s -> s.to_string ())).to_vec ()
+
+test "a block under a heading that holds a term counts"
+  doc = "# T\n\n## Comments\n\nfirst words\n\n## Other\n\nsecond words\n\n# Comments too\n\nthird words\n"
+  got = (focused doc "comments" 100).expect "a match"
+  assert_eq! \-> got.text \-> "# T\n\n## Comments\n\nfirst words\n"
+
+test "the lead block comes first when it holds a term"
+  doc = "# T\n\nclosed on Monday\n\nclosed rare rare words here and there\n\nrare\n\nrare\n\nrare\n\nrare\n\nrare\n\nrare\n\nrare\n\nrare\n\nrare\n\nrare\n\nrare\n"
+  got = (focused doc "closed rare" 8).expect "a match"
+  assert_eq! \-> got.text \-> "# T\n\nclosed on Monday\n"
