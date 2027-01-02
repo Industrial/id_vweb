@@ -9,17 +9,8 @@ import id_effect::{Effect, HCons, HNil, Never, caps}
 
 import crate::cache::{Request, Response}
 
--- Where text goes.
-pub class Printer
-  print : &Self -> String -> Effect () Never
-
--- The status the program exits with.
-pub class Exiting
-  exit : &Self -> u8 -> Effect () Never
-
--- The MCP client's messages: one line each, None once stdin has ended.
-pub class Lines
-  next : &Self -> Effect (Option String) Never
+-- The kernel (stdout, stderr, the exit status, stdin's lines) is id_vprogram's.
+pub import id_vprogram::ports::{Exit, Exiting, Lines, Printer, Stderr, Stdin, Stdout}
 
 -- HTTP GET: the response (any status), or why there is none.
 pub class Web
@@ -36,21 +27,8 @@ pub class Disk
 pub class Clock
   now : &Self -> Effect u64 Never
 
-@derive Clone
-pub newtype Stdout = Stdout
-  pub inner (Arc (dyn Printer + Send + Sync))
-
-@derive Clone
-pub newtype Stderr = Stderr
-  pub inner (Arc (dyn Printer + Send + Sync))
-
-@derive Clone
-pub newtype Exit = Exit
-  pub inner (Arc (dyn Exiting + Send + Sync))
-
-@derive Clone
-pub newtype Input = Input
-  pub inner (Arc (dyn Lines + Send + Sync))
+-- The MCP client's messages (stdin), as vweb has always named the capability.
+pub type Input = Stdin
 
 @derive Clone
 pub newtype Http = Http

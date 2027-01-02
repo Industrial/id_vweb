@@ -28,6 +28,8 @@ build = "build.rs"
 [dependencies]
 # One id_effect version per build (types do not unify across versions): pinned exactly.
 id_effect = { version = "=0.15.0", default-features = false }
+# The program edge (the kernel capabilities, atomic writes, XDG): shared by every id_v* tool.
+id_vprogram = "=0.1.0"
 # readability.js in Rust: the main content, as Markdown; dom_query (re-exported) for selectors.
 dom_smoothie = "=0.20.0"
 # PDF text, pure Rust (on lopdf); pinned exactly.
