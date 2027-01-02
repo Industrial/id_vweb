@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.9 - 2027-01-02
+
+### Fixes and other changes
+
+- refactor: the program edge from id_vprogram 0.1.0 (#28) (02eb874)
+
 ## 0.1.8 - 2027-01-01
 
 ### Fixes and other changes
