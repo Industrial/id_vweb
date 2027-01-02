@@ -7,9 +7,8 @@
 -- real machine (a loopback server, a scratch directory); the program is
 -- tested on in-memory capabilities (`memory.vlt`).
 
-import std::fs::{DirBuilder, OpenOptions, Permissions}
-import std::io::{BufRead, Write}
-import std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt}
+import std::fs::{DirBuilder, Permissions}
+import std::os::unix::fs::{DirBuilderExt, PermissionsExt}
 import std::path::{Path, PathBuf}
 import std::process::{Command, ExitCode, Stdio}
 import std::sync::{Arc, OnceLock}
@@ -17,17 +16,19 @@ import std::sync::atomic::{AtomicU8, Ordering}
 import std::time::{Duration, SystemTime, UNIX_EPOCH}
 
 import id_effect::{Effect, Layer, Never, sync}
+import id_vprogram::live::{exit, stderr, stdin, stdout}
+import id_vprogram::xdg::{Base, Vars, dir_for}
 import ureq::ResponseExt
 
 import crate::adapters::wants_token
 import crate::app::program
 import crate::cache::{Request, Response, body_text}
-import crate::ports::{AppEnv, Clock, Disk, Exit, Exiting, Http, Input, Lines, Printer, Stderr, Stdout, Store, Time, Web, World, env}
+import crate::ports::{AppEnv, Clock, Disk, Http, Store, Time, Web, World, env}
 import crate::search::SEARXNG
 import crate::tools::Settings
 
 -- A program that dies (a panic) never sets a status: it exits with this.
-pub const DIED : u8 = 101
+pub import id_vprogram::live::DIED
 
 -- The whole request, redirects included, may take this long.
 pub const TIMEOUT_SECS : u64 = 30
@@ -40,50 +41,6 @@ pub const MAX_REDIRECTS : u32 = 5
 pub const MAX_BODY_BYTES : u64 = 10 * 1024 * 1024
 
 pub const USER_AGENT : &str = "vweb/0.1 (+https://github.com/Industrial/id_vweb)"
-
--- Written whole; a closed pipe is not worth a panic.
-data StdoutPrinter = StdoutPrinter
-
-instance Printer StdoutPrinter
-  print : &Self -> String -> Effect () Never
-  print it text = sync $ move \-> written (std::io::stdout ().lock ()) text
-
-data StderrPrinter = StderrPrinter
-
-instance Printer StderrPrinter
-  print : &Self -> String -> Effect () Never
-  print it text = sync $ move \-> written (std::io::stderr ().lock ()) text
-
-written : given <W: Write> W -> String -> ()
-written sink text =
-  mut sink = sink
-  (sink.write_all (text.as_bytes ())).ok ()
-  (sink.flush ()).ok ()
-  ()
-
--- The status, kept for `start` to return.
-data LiveExit
-  code (Arc AtomicU8)
-
-instance Exiting LiveExit
-  exit : &Self -> u8 -> Effect () Never
-  exit it code =
-    kept = Arc::clone $ &it.code
-    sync $ move \-> kept.store code Ordering::SeqCst
-
--- A line of `reader`, or None at its end (or a read error).
-line_of : given <B: BufRead> B -> Option String
-line_of reader =
-  mut reader = reader
-  mut line   = String::new ()
-  | reader.read_line (&mut line) is Ok n && n > 0 = Some line
-  | _                                              = None
-
-data StdinLines = StdinLines
-
-instance Lines StdinLines
-  next : &Self -> Effect (Option String) Never
-  next it = sync $ move \-> line_of (std::io::stdin ().lock ())
 
 -- HTTP over ureq. Any status is a response (the cache decides what it means).
 -- The GitHub API is asked with a token from `gh` when gh is set up (asked once,
@@ -165,9 +122,12 @@ data CacheDir
 -- $XDG_CACHE_HOME/vweb, else ~/.cache/vweb, else one under the temporary directory.
 pub cache_dir : Option String -> Option String -> PathBuf
 cache_dir cache home =
-  | cache.filter (\c -> c.starts_with '/') is Some c = (Path::new (&c)).join "vweb"
-  | home.filter (\h -> h.starts_with '/') is Some h  = (Path::new (&h)).join ".cache/vweb"
-  | _                                                = (std::env::temp_dir ()).join "vweb"
+  v = Vars {
+    home,
+    cache_home = cache,
+    ...Vars::default ()
+  }
+  (dir_for (&v) Base::Cache "vweb").unwrap_or ((std::env::temp_dir ()).join "vweb")
 
 private_dir : &Path -> std::io::Result ()
 private_dir dir =
@@ -177,21 +137,12 @@ private_dir dir =
   (builder.create dir)?
   std::fs::set_permissions dir (Permissions::from_mode 0o700)
 
--- Written to a private temporary file, then renamed over `path`: a reader
--- never sees half a file.
+-- Written privately and atomically (id_vprogram: a 0600 temporary file beside it,
+-- fsynced, renamed, the directory fsynced), in a directory kept private.
 pub write_private : &Path -> &str -> std::io::Result ()
 write_private path text =
-  dir = (path.parent ()).unwrap_or (Path::new "/")
-  (private_dir dir)?
-  tmp = path.with_extension "tmp-{std::process::id ()}"
-  mut options = OpenOptions::new ()
-  options.write true
-  options.create true
-  options.truncate true
-  options.mode 0o600
-  mut file = (options.open (&tmp))?
-  (file.write_all (text.as_bytes ()))?
-  std::fs::rename (&tmp) path
+  (private_dir $ (path.parent ()).unwrap_or (Path::new "/"))?
+  id_vprogram::atomic::write_private path (text.as_bytes ())
 
 instance Disk CacheDir
   load : &Self -> String -> Effect (Option String) Never
@@ -221,20 +172,10 @@ instance Clock SystemClock
 -- The live environment, its status kept in `code`, its cache in `dir`.
 pub layer : Arc AtomicU8 -> PathBuf -> Vec String -> Layer AppEnv Never
 layer code dir token_cmd = Layer::succeed $ env $ World {
-  out = Stdout {
-    inner = Arc::new StdoutPrinter,
-  },
-  err = Stderr {
-    inner = Arc::new StderrPrinter,
-  },
-  exit = Exit {
-    inner = Arc::new (LiveExit {
-      code,
-    }),
-  },
-  input = Input {
-    inner = Arc::new StdinLines,
-  },
+  out = stdout (),
+  err = stderr (),
+  exit = exit code,
+  input = stdin (),
   http = Http {
     inner = Arc::new (LiveWeb {
       agent = web_agent,
@@ -273,7 +214,7 @@ start =
 import std::sync::Mutex
 
 @cfg test
-import std::io::Read
+import std::io::{Read, Write}
 
 @cfg test
 served : Vec String -> (String, Arc (Mutex (Vec String)))
@@ -375,22 +316,9 @@ test "where the cache lives"
   assert_eq! \-> cache_dir (s "rel") (s "/h") \-> PathBuf::from "/h/.cache/vweb"
   assert_eq! \-> cache_dir None None \-> (std::env::temp_dir ()).join "vweb"
 
-test "the other live capabilities print, read lines, tell the time and keep the status"
-  out = (StdoutPrinter.print (String::new ())).block_on ()
-  assert! \-> matches!(out, id_effect::Exit::Success(()))
-  err = (StderrPrinter.print (String::new ())).block_on ()
-  assert! \-> matches!(err, id_effect::Exit::Success(()))
-  assert_eq! \-> line_of (std::io::Cursor::new "a\nb") \-> Some ("a\n".to_string ())
-  assert_eq! \-> line_of (std::io::Cursor::new "") \-> None
+test "the clock tells the time"
   t = (SystemClock.now ()).block_on ().into_result ().ok ()
   assert! \-> t.is_some_and (\s -> s > 1700000000)
-  code = Arc::new $ AtomicU8::new DIED
-  kept = LiveExit {
-    code = Arc::clone $ &code,
-  }
-  set = (kept.exit 3).block_on ()
-  assert! \-> matches!(set, id_effect::Exit::Success(()))
-  assert_eq! \-> code.load Ordering::SeqCst \-> 3
 
 test "the live Web capability answers through ureq"
   closed = ((std::net::TcpListener::bind "127.0.0.1:0").expect "a port").local_addr ().expect "addr"

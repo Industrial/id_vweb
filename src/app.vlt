@@ -5,34 +5,15 @@
 -- The server is one id_effect program: a step that reads one line, answers it
 -- and says whether to go on, repeated on `Schedule::forever` while it does.
 
-import id_effect::{Effect, Need, Never, Schedule, need, succeed}
+import id_effect::{Effect, Never, Schedule, succeed}
+import id_vprogram::ports::{exit_with, next_line, say, warn}
 
 import crate::cli::{Command, USAGE, parse_args}
 import crate::mcp::respond
-import crate::ports::{AppEnv, Exit, Input, Stderr, Stdout}
+import crate::ports::AppEnv
 import crate::tools::{Answer, Settings, Tool, run}
 
 pub const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
-
-say : String -> Effect () Never AppEnv
-say text =
-  out : Need Stdout = need ()
-  out.flat_map (move \o -> (o.inner.print text).any_env ())
-
-warn : String -> Effect () Never AppEnv
-warn text =
-  err : Need Stderr = need ()
-  err.flat_map (move \e -> (e.inner.print text).any_env ())
-
-exit_with : u8 -> Effect () Never AppEnv
-exit_with code =
-  exit : Need Exit = need ()
-  exit.flat_map (move \x -> (x.inner.exit code).any_env ())
-
-next_line : Effect (Option String) Never AppEnv
-next_line =
-  input : Need Input = need ()
-  input.flat_map (move \i -> i.inner.next ().any_env ())
 
 -- Print, then set the status.
 ended : String -> String -> u8 -> Effect () Never AppEnv
@@ -50,7 +31,7 @@ sent out =
 
 -- One step of the server: a line read and answered; false once stdin has ended.
 step : Settings -> Effect bool Never AppEnv
-step settings = next_line.flat_map (move \line -> stepped settings line)
+step settings = (next_line ()).flat_map (move \line -> stepped settings line)
 
 stepped : Settings -> Option String -> Effect bool Never AppEnv
 stepped settings line =

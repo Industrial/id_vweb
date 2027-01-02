@@ -796,11 +796,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "id_vbdd"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64de50b4b3284b5c0c327e9bfa839fe2b28bfc3bf6a009814f2b6378c91620fc"
+
+[[package]]
+name = "id_vprogram"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d033bb6b9f673081882f145d7313e907b96b06a1d6bf71d911560a22b4617923"
+dependencies = [
+ "id_effect",
+ "id_vbdd",
+ "voltaic-diag",
+ "voltaic-driver",
+]
+
+[[package]]
 name = "id_vweb"
 version = "0.1.8"
 dependencies = [
  "dom_smoothie",
  "id_effect",
+ "id_vprogram",
  "pdf-extract",
  "regex",
  "serde_json",
